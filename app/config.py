@@ -93,6 +93,7 @@ ENV_OVERRIDES: dict[str, tuple[str, str]] = {
     "DIFY_BASE_URL": ("dify", "base_url"),
     "DIFY_DATASET_ID": ("dify", "dataset_id"),
     "DIFY_DATASET_API_KEY": ("dify", "api_key"),
+    "RAG_MAX_QUERY_CHARS": ("rag", "max_query_chars"),
 }
 
 
@@ -260,6 +261,10 @@ class RagSettings(BaseModel):
     top_k: int = Field(ge=1)
     timeout: int = Field(gt=0)
     max_context_chars: int = Field(gt=0)
+    # 检索 query 的字符数上限：对话日志取材与 Dify 客户端截断都用它，
+    # 默认值与 DialogueLog.DEFAULT_QUERY_MAX_CHARS、
+    # DifyRetriever.DEFAULT_MAX_QUERY_LENGTH 对齐。
+    max_query_chars: int = Field(default=500, gt=0)
     score_threshold_enabled: bool
     # 增补项，见《接口契约》Dify 检索请求体一节
     score_threshold: float = Field(ge=0)
@@ -433,6 +438,11 @@ def _apply_env_overrides(data: dict[str, Any]) -> None:
         if env_name == "CLASSIFIER_TIMEOUT":
             try:
                 value = float(value)
+            except ValueError:
+                continue
+        elif env_name == "RAG_MAX_QUERY_CHARS":
+            try:
+                value = int(value)
             except ValueError:
                 continue
         bucket[key] = value

@@ -1951,6 +1951,7 @@ def select_retriever(config: AppConfig) -> MockRetriever | DifyRetriever | None:
         dify.api_key.strip(),
         top_k=config.rag.top_k,
         timeout=float(config.rag.timeout),
+        max_query_length=config.rag.max_query_chars,
         score_threshold_enabled=config.rag.score_threshold_enabled,
         score_threshold=(
             config.rag.score_threshold if config.rag.score_threshold_enabled else None

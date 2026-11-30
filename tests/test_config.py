@@ -657,6 +657,15 @@ def test_env_overrides_classifier(
     assert config.classifier.timeout == 1.2
 
 
+def test_env_overrides_rag_max_query_chars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RAG_MAX_QUERY_CHARS 覆盖 rag.max_query_chars，并转成 int。"""
+    monkeypatch.setenv("RAG_MAX_QUERY_CHARS", "800")
+    config = load_config(_write_config(tmp_path, _base_config()))
+    assert config.rag.max_query_chars == 800
+
+
 def test_env_override_targets_are_documented() -> None:
     """环境变量只映射到对应配置项。"""
     assert ENV_OVERRIDES == {
@@ -669,6 +678,7 @@ def test_env_override_targets_are_documented() -> None:
         "DIFY_BASE_URL": ("dify", "base_url"),
         "DIFY_DATASET_ID": ("dify", "dataset_id"),
         "DIFY_DATASET_API_KEY": ("dify", "api_key"),
+        "RAG_MAX_QUERY_CHARS": ("rag", "max_query_chars"),
     }
 
 

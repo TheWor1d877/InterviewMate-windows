@@ -35,6 +35,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from app.config import current_config
 from app.utils.logger import REPO_ROOT, log_event
 
 __all__ = [
@@ -342,7 +343,7 @@ class DialogueLog:
         selected.reverse()
         return "\n".join(selected)
 
-    def interviewer_query(self, max_chars: int = DEFAULT_QUERY_MAX_CHARS) -> str:
+    def interviewer_query(self, max_chars: int | None = None) -> str:
         """取材分类与检索用的 query：取材起点以来面试官发言的拼接。
 
         从取材起点（上一次 :meth:`reset_query_start`，没重置过时是会话
@@ -350,9 +351,17 @@ class DialogueLog:
         话；超过 ``max_chars`` 时取尾部并按句子边界切，整句保留，
         保留最新内容。
 
-        :param max_chars: 拼接结果的上限。
+        :param max_chars: 拼接结果的上限；None 时从
+            ``current_config().rag.max_query_chars`` 读取，读不到则用
+            :data:`DEFAULT_QUERY_MAX_CHARS`。
         :returns: 取材 query，没有面试官发言时是空串。
         """
+        if max_chars is None:
+            config = current_config()
+            max_chars = (
+                config.rag.max_query_chars if config is not None
+                else DEFAULT_QUERY_MAX_CHARS
+            )
         texts: list[str] = []
         for line in self._lines[self._query_start :]:
             parsed = _parse_line(line)

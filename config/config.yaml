@@ -88,6 +88,9 @@ rag:
   top_k: 4
   timeout: 8
   max_context_chars: 8000
+  # 检索 query 的字符数上限：对话日志取材与 Dify 客户端截断都用它，
+  # 可被环境变量 RAG_MAX_QUERY_CHARS 覆盖
+  max_query_chars: 500
   score_threshold_enabled: false
   score_threshold: 0.0
   reranking_enable: false

@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from app.dialogue import dialogue_log as dialogue_log_module
 from app.dialogue.dialogue_log import (
     QUESTION_MARK_PREFIX,
     ROLE_INTERVIEWER,
@@ -350,6 +352,40 @@ def test_interviewer_query_start_zeros_on_new_session(tmp_path: Path) -> None:
     log.append(ROLE_INTERVIEWER, "新会话的题。")
 
     assert log.interviewer_query() == "新会话的题。"
+
+
+def test_interviewer_query_reads_limit_from_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """不传 max_chars 时上限取 current_config().rag.max_query_chars。"""
+    monkeypatch.setattr(
+        dialogue_log_module,
+        "current_config",
+        lambda: SimpleNamespace(rag=SimpleNamespace(max_query_chars=100)),
+    )
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "短句。" + "长" * 300 + "。")
+    log.append(ROLE_INTERVIEWER, "最新的问题是什么？")
+
+    query = log.interviewer_query()
+
+    assert query == "最新的问题是什么？"
+
+
+def test_interviewer_query_falls_back_to_default_without_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """配置没加载时用 DEFAULT_QUERY_MAX_CHARS（500），两句都装得下。"""
+    monkeypatch.setattr(dialogue_log_module, "current_config", lambda: None)
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "短句。" + "长" * 300 + "。")
+    log.append(ROLE_INTERVIEWER, "最新的问题是什么？")
+
+    query = log.interviewer_query()
+
+    assert query == "短句。" + "长" * 300 + "。最新的问题是什么？"
 
 
 def test_tail_by_sentences_keeps_whole_sentences() -> None:
