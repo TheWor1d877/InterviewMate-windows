@@ -86,6 +86,10 @@ RETIRED_MODEL_NAMES: tuple[str, ...] = (
 ENV_OVERRIDES: dict[str, tuple[str, str]] = {
     "MODEL_BASE_URL": ("model", "base_url"),
     "MODEL_NAME": ("model", "name"),
+    "CLASSIFIER_BASE_URL": ("classifier", "base_url"),
+    "CLASSIFIER_NAME": ("classifier", "name"),
+    "CLASSIFIER_API_KEY": ("classifier", "api_key"),
+    "CLASSIFIER_TIMEOUT": ("classifier", "timeout"),
     "DIFY_BASE_URL": ("dify", "base_url"),
     "DIFY_DATASET_ID": ("dify", "dataset_id"),
     "DIFY_DATASET_API_KEY": ("dify", "api_key"),
@@ -128,12 +132,21 @@ class UISettings(BaseModel):
 
 
 class HotkeySettings(BaseModel):
-    """Textual 内部快捷键绑定。"""
+    """Textual 内部快捷键绑定。
+
+    功能键的语义：``voice_toggle`` 普通模式下按住说话；``screenshot`` 截图提问；
+    ``project_mode`` 进出项目模式；``project_mic`` 项目模式下开始/结束采集；
+    ``project_send`` 项目模式下发送对话日志的最后一句；
+    ``reanalyze`` 普通模式重新分析当前问题。
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     voice_toggle: str = Field(min_length=1)
     screenshot: str = Field(min_length=1)
+    project_mode: str = Field(min_length=1, default="F9")
+    project_mic: str = Field(min_length=1, default="F10")
+    project_send: str = Field(min_length=1, default="F11")
     new_question: str = Field(min_length=1)
     cancel: str = Field(min_length=1)
     reanalyze: str = Field(min_length=1)
@@ -227,6 +240,17 @@ class ModelSettings(BaseModel):
         return value
 
 
+class ClassifierSettings(BaseModel):
+    """独立题型分类模型；留空时复用主模型。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    base_url: str = ""
+    name: str = ""
+    api_key: str = Field(default="", repr=False)
+    timeout: float = Field(default=2.5, gt=0)
+
+
 class RagSettings(BaseModel):
     """Dify 检索参数。"""
 
@@ -310,6 +334,7 @@ class AppConfig(BaseModel):
     asr: ASRSettings
     screenshot: ScreenshotSettings
     model: ModelSettings
+    classifier: ClassifierSettings = Field(default_factory=ClassifierSettings)
     rag: RagSettings
     # Dify 连接参数的默认值来自 DifySettings 自身，配置文件里没写也能加载
     dify: DifySettings = Field(default_factory=DifySettings)
@@ -405,6 +430,11 @@ def _apply_env_overrides(data: dict[str, Any]) -> None:
         if not isinstance(bucket, dict):
             bucket = {}
             data[section] = bucket
+        if env_name == "CLASSIFIER_TIMEOUT":
+            try:
+                value = float(value)
+            except ValueError:
+                continue
         bucket[key] = value
 
 

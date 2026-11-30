@@ -1,8 +1,9 @@
 """项目模式对话日志的测试。
 
 覆盖：会话文件创建与命名、追加格式、角色校验、空句忽略、换行压平、
-问题记号、recent_text 的顺序与行边界截断、full_text、clear 封存重开、
-未开会话时 append 自动开会话、同秒重开的文件名去重。
+问题记号、recent_text 的顺序与行边界截断、上下文去时间戳、latest_text 取
+最后一句、latest_role、full_text、clear 封存重开、未开会话时 append 自动开
+会话、同秒重开的文件名去重。
 """
 
 from __future__ import annotations
@@ -35,6 +36,11 @@ def _session_files(log: DialogueLog) -> list[Path]:
     """列出日志目录下的会话文件。"""
     assert log.session_path is not None
     return sorted(log._log_dir.glob("*.md"))  # noqa: SLF001 - 测试读内部目录
+
+
+def _strip_timestamp(line: str) -> str:
+    """去掉行首的 ``{HH:MM:SS} ``，与 recent_text 的上下文格式对齐。"""
+    return re.sub(r"^\d{2}:\d{2}:\d{2} ", "", line)
 
 
 def test_start_session_creates_file_and_returns_id(tmp_path: Path) -> None:
@@ -151,7 +157,30 @@ def test_recent_text_returns_all_within_limit(tmp_path: Path) -> None:
     log.append(ROLE_INTERVIEWER, "第二句")
     log.append(ROLE_SELF, "第三句")
 
-    assert log.recent_text(8000) == log.full_text
+    expected = [_strip_timestamp(line) for line in log.full_text.splitlines()]
+    assert log.recent_text(8000) == "\n".join(expected)
+
+
+def test_recent_text_strips_timestamps_keeps_role_and_marker(
+    tmp_path: Path,
+) -> None:
+    """上下文不带时间戳，``[角色]`` 与 ``**[问题]**`` 保留，文件里仍带时间戳。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "第一句面试官的话。")
+    log.append(ROLE_SELF, "我的回答。")
+    log.mark_question("什么是闭包？")
+
+    recent = log.recent_text(8000)
+
+    assert not re.search(r"\d{2}:\d{2}:\d{2}", recent)
+    assert f"[{ROLE_INTERVIEWER}] 第一句面试官的话。" in recent
+    assert f"[{ROLE_SELF}] 我的回答。" in recent
+    assert f"[{ROLE_INTERVIEWER}] {QUESTION_MARK_PREFIX} 什么是闭包？" in recent
+    path = log.session_path
+    assert path is not None
+    file_lines = path.read_text(encoding="utf-8").splitlines()[1:]
+    assert all(SENTENCE_LINE_PATTERN.match(line) for line in file_lines)
 
 
 def test_recent_text_truncates_on_line_boundary(tmp_path: Path) -> None:
@@ -162,15 +191,14 @@ def test_recent_text_truncates_on_line_boundary(tmp_path: Path) -> None:
     log.append(ROLE_INTERVIEWER, "二" * 8)
     log.append(ROLE_SELF, "三" * 6)
 
-    stored = log.full_text.splitlines()
-    full = log.full_text
-    # 上限比全文少一个字符：最早的那行装不下，其余的都要装下
-    recent = log.recent_text(len(full) - 1)
+    stored = [_strip_timestamp(line) for line in log.full_text.splitlines()]
+    # 上限按行缓存算，比全文少一个字符：最早的那行装不下，其余的都要装下
+    recent = log.recent_text(len(log.full_text) - 1)
 
     assert recent == "\n".join(stored[1:])
-    assert len(recent) <= len(full) - 1
+    assert len(recent) <= len(log.full_text) - 1
     # 上限回到全文长度时三行都收进来
-    assert log.recent_text(len(full)) == full
+    assert log.recent_text(len(log.full_text)) == "\n".join(stored)
 
 
 def test_recent_text_single_oversized_line_tail(tmp_path: Path) -> None:
@@ -194,6 +222,55 @@ def test_recent_text_empty_or_zero_limit(tmp_path: Path) -> None:
     log.append(ROLE_SELF, "有内容")
     assert log.recent_text(0) == ""
     assert log.recent_text(-1) == ""
+
+
+def test_latest_text_returns_last_sentence(tmp_path: Path) -> None:
+    """latest_text 取最后一条句子，按角色过滤时跳过别的角色。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "第一句面试官的话。")
+    log.append(ROLE_SELF, "我的回答。")
+
+    assert log.latest_text() == "我的回答。"
+    assert log.latest_text(ROLE_INTERVIEWER) == "第一句面试官的话。"
+    assert log.latest_is_question(ROLE_INTERVIEWER) is False
+
+
+def test_latest_text_strips_question_marker(tmp_path: Path) -> None:
+    """问题标记行的 ``**[问题]**`` 前缀被剥掉，正文原样返回。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_SELF, "我的回答。")
+    log.mark_question("什么是闭包？")
+
+    assert log.latest_text(ROLE_INTERVIEWER) == "什么是闭包？"
+    assert log.latest_is_question(ROLE_INTERVIEWER) is True
+    assert log.latest_text() == "什么是闭包？"
+
+
+def test_latest_text_empty_without_sentences(tmp_path: Path) -> None:
+    """没有句子或没有该角色的句子时返回空串。"""
+    log = _make_log(tmp_path)
+    assert log.latest_text() == ""
+    log.start_session()
+    log.append(ROLE_SELF, "只有我说的话。")
+
+    assert log.latest_text() == "只有我说的话。"
+    assert log.latest_text(ROLE_INTERVIEWER) == ""
+    assert log.latest_is_question(ROLE_INTERVIEWER) is False
+
+
+def test_latest_role_returns_last_sentence_role(tmp_path: Path) -> None:
+    """latest_role 取最后一条句子的角色，没有句子时是 None。"""
+    log = _make_log(tmp_path)
+    assert log.latest_role() is None
+    log.start_session()
+    assert log.latest_role() is None
+
+    log.append(ROLE_INTERVIEWER, "面试官的话。")
+    assert log.latest_role() == ROLE_INTERVIEWER
+    log.mark_question("我自己的话也能当问题。", role=ROLE_SELF)
+    assert log.latest_role() == ROLE_SELF
 
 
 def test_clear_keeps_old_file_and_starts_new(tmp_path: Path) -> None:

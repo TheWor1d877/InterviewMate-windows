@@ -1,7 +1,8 @@
 """模型题型判定客户端的测试。
 
-用假补全客户端验证：合法 JSON 解析（type + project_scope + reason）、
-围栏与前后废话容错、非法回复抛 ``ValueError``、超时抛 ``TimeoutError``，
+用假补全客户端验证：合法 JSON 解析（只有 type 与 reason）、三个标签的推导
+（project 对应 full 且检索，其余对应 none 且不检索）、围栏与前后废话容错、
+非法回复抛 ``ValueError``、超时抛 ``TimeoutError``，
 以及 ``config/projects.md`` 项目清单的读取与 prompt 注入。不发网络请求。
 """
 
@@ -60,53 +61,71 @@ class FakeCompletionClient:
 
 
 # ----------------------------------------------------------------
-# JSON 契约解析：type + project_scope + reason
+# JSON 契约解析：只有 type 与 reason
 # ----------------------------------------------------------------
 
 
 async def test_valid_json_maps_to_classification() -> None:
-    """合法 JSON 解出 type、project_scope 与 reason，来源标成 llm。"""
-    client = FakeCompletionClient(
-        reply='{"type": "coding", "project_scope": "none", "reason": "算法题"}'
-    )
+    """合法 JSON 解出 type 与 reason，来源标成 llm。"""
+    client = FakeCompletionClient(reply='{"type": "coding", "reason": "要求写代码"}')
     classifier = OpenAICompatQuestionClassifier(client, projects_profile="")
 
-    result = await classifier.classify("给定一个数组，返回两数之和")
+    result = await classifier.classify("实现一个快速排序算法")
 
     assert isinstance(result, Classification)
     assert result.question_type == "coding"
     assert result.project_scope == "none"
     assert result.rag_required is False
-    assert result.reason == "算法题"
+    assert result.reason == "要求写代码"
     assert result.source == "llm"
     assert result.matched_rules == ("llm",)
     assert len(client.calls) == 1
     call = client.calls[0]
-    assert call["max_tokens"] == 128
+    assert call["max_tokens"] == 512
     assert call["temperature"] == 0.0
     assert call["messages"][0]["role"] == "system"
     assert "只输出" in call["messages"][0]["content"]
     assert "JSON" in call["messages"][0]["content"]
     assert call["messages"][1] == {
         "role": "user",
-        "content": "给定一个数组，返回两数之和",
+        "content": "实现一个快速排序算法",
     }
 
 
 @pytest.mark.parametrize(
-    ("scope", "expected_rag"),
-    [("none", False), ("mixed", True), ("full", True)],
+    ("question_type", "expected_scope", "expected_rag"),
+    [
+        ("project", "full", True),
+        ("conceptual", "none", False),
+        ("coding", "none", False),
+    ],
 )
-async def test_project_scope_drives_rag_required(scope: str, expected_rag: bool) -> None:
-    """rag_required 由 project_scope 推导：mixed 与 full 检索，none 不检索。"""
+async def test_type_drives_scope_and_rag_required(
+    question_type: str, expected_scope: str, expected_rag: bool
+) -> None:
+    """project 推导 full 与检索，其余两个标签推导 none 与不检索。"""
     client = FakeCompletionClient(
-        reply=f'{{"type": "project", "project_scope": "{scope}", "reason": "依据"}}'
+        reply=f'{{"type": "{question_type}", "reason": "依据"}}'
     )
 
     result = await OpenAICompatQuestionClassifier(client, projects_profile="").classify("题面")
 
-    assert result.project_scope == scope
+    assert result.question_type == question_type
+    assert result.project_scope == expected_scope
     assert result.rag_required is expected_rag
+
+
+async def test_extra_fields_in_reply_are_ignored() -> None:
+    """回复里多带的 project_scope 不再参与判定，按 type 推导。"""
+    client = FakeCompletionClient(
+        reply='{"type": "conceptual", "project_scope": "full", "reason": "通用知识"}'
+    )
+
+    result = await OpenAICompatQuestionClassifier(client, projects_profile="").classify("题面")
+
+    assert result.question_type == "conceptual"
+    assert result.project_scope == "none"
+    assert result.rag_required is False
 
 
 async def test_code_fence_and_surrounding_text_are_tolerated() -> None:
@@ -114,27 +133,32 @@ async def test_code_fence_and_surrounding_text_are_tolerated() -> None:
     reply = (
         "好的，判定如下：\n"
         "```json\n"
-        '{"type": "system_design", "project_scope": "none", "reason": "通用设计题"}\n'
+        '{"type": "conceptual", "reason": "通用知识题"}\n'
         "```\n"
         "以上。"
     )
     client = FakeCompletionClient(reply=reply)
 
     result = await OpenAICompatQuestionClassifier(client, projects_profile="").classify(
-        "设计一个短链服务"
+        "什么是快速排序"
     )
 
-    assert result.question_type == "system_design"
+    assert result.question_type == "conceptual"
     assert result.project_scope == "none"
     assert result.rag_required is False
-    assert result.reason == "通用设计题"
+    assert result.reason == "通用知识题"
+
+
+def test_legal_question_types_are_the_three_labels() -> None:
+    """模型判定只允许 conceptual、coding、project 三个标签。"""
+    assert LEGAL_QUESTION_TYPES == frozenset({"conceptual", "coding", "project"})
 
 
 @pytest.mark.parametrize("question_type", sorted(LEGAL_QUESTION_TYPES))
 async def test_all_legal_types_are_accepted(question_type: str) -> None:
-    """五个合法 type 都能解析。"""
+    """三个合法 type 都能解析。"""
     client = FakeCompletionClient(
-        reply=f'{{"type": "{question_type}", "project_scope": "none", "reason": "依据"}}'
+        reply=f'{{"type": "{question_type}", "reason": "依据"}}'
     )
 
     result = await OpenAICompatQuestionClassifier(client, projects_profile="").classify("题面")
@@ -145,16 +169,16 @@ async def test_all_legal_types_are_accepted(question_type: str) -> None:
 @pytest.mark.parametrize(
     "reply",
     [
-        # 非法 type：debugging 不在模型判定允许的取值里
-        '{"type": "debugging", "project_scope": "none", "reason": "报错"}',
-        # 缺少 project_scope
-        '{"type": "coding", "reason": "算法题"}',
-        # project_scope 不是合法取值
-        '{"type": "coding", "project_scope": "all", "reason": "算法题"}',
+        # 非法 type：debugging 不在三标签里
+        '{"type": "debugging", "reason": "报错"}',
+        # 旧标签 system_design 也不再接受
+        '{"type": "system_design", "reason": "设计题"}',
+        # 缺少 type
+        '{"reason": "算法题"}',
         # 缺少 reason
-        '{"type": "coding", "project_scope": "none"}',
+        '{"type": "coding"}',
         # reason 不是字符串
-        '{"type": "coding", "project_scope": "none", "reason": 1}',
+        '{"type": "coding", "reason": 1}',
         # 不是 JSON
         "这道题是算法题",
         # 空串
@@ -162,7 +186,7 @@ async def test_all_legal_types_are_accepted(question_type: str) -> None:
     ],
 )
 async def test_invalid_reply_raises_value_error(reply: str) -> None:
-    """非法 type、缺字段、非法 project_scope、非 JSON 都抛 ValueError，由上层回退。"""
+    """非法 type、缺字段、非 JSON 都抛 ValueError，由上层回退。"""
     client = FakeCompletionClient(reply=reply)
 
     with pytest.raises(ValueError):
@@ -172,7 +196,7 @@ async def test_invalid_reply_raises_value_error(reply: str) -> None:
 async def test_timeout_raises_timeout_error() -> None:
     """超过超时时间抛 TimeoutError，由上层回退规则。"""
     client = FakeCompletionClient(
-        reply='{"type": "coding", "project_scope": "none", "reason": "算法题"}',
+        reply='{"type": "coding", "reason": "算法题"}',
         delay=0.5,
     )
     classifier = OpenAICompatQuestionClassifier(client, projects_profile="", timeout=0.01)
@@ -251,15 +275,43 @@ def test_build_system_prompt_without_profile_has_no_projects_section() -> None:
     """清单为空时不注入项目段，判定规则仍在。"""
     prompt = _build_system_prompt("")
 
-    assert "项目清单" not in prompt
+    assert "求职者本人的项目清单" not in prompt
     assert "判定规则" in prompt
+
+
+def test_classifier_prompt_declares_three_labels() -> None:
+    """判定提示词只要求 type 与 reason，取值是三标签。"""
+    prompt = _build_system_prompt("")
+
+    assert '"conceptual|coding|project"' in prompt
+    assert "reason" in prompt
+    assert "project_scope" not in prompt
+
+
+def test_classifier_prompt_keeps_concepts_normal() -> None:
+    """普通题不得硬扯项目，代码题只在明确要求写代码时判。"""
+    prompt = _build_system_prompt("")
+
+    assert "什么是快速排序" in prompt
+    assert "实现一个快速排序算法" in prompt
+    assert "只有用户明确要求写代码" in prompt
+    assert "不得把普通题硬判成 project" in prompt
+    assert "拿不准时判 conceptual" in prompt
+
+
+def test_classifier_prompt_separates_definition_from_howto() -> None:
+    """纯定义问法判 conceptual，命中项目技术的怎么做问法判 project。"""
+    prompt = _build_system_prompt("")
+
+    assert "什么是流式语音识别" in prompt
+    assert "流式语音识别是怎么做的" in prompt
+    assert "即使 X 出现在项目清单里" in prompt
+    assert "问“怎么做、如何实现、怎么用、如何设计”" in prompt
 
 
 async def test_classifier_injects_profile_into_system_message() -> None:
     """构造时传 projects_profile 后，发请求的 system 消息带清单内容。"""
-    client = FakeCompletionClient(
-        reply='{"type": "project", "project_scope": "full", "reason": "本人项目"}'
-    )
+    client = FakeCompletionClient(reply='{"type": "project", "reason": "本人项目"}')
     classifier = OpenAICompatQuestionClassifier(
         client, projects_profile="示例项目A：电商订单系统"
     )
@@ -268,7 +320,7 @@ async def test_classifier_injects_profile_into_system_message() -> None:
 
     system_content = client.calls[0]["messages"][0]["content"]
     assert "示例项目A：电商订单系统" in system_content
-    assert "project_scope" in system_content
+    assert "求职者本人的项目清单" in system_content
 
 
 def test_classifier_reads_default_projects_path(

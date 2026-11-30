@@ -46,6 +46,10 @@ class RetrievalPolicy:
         """是否处于强制项目模式。"""
         return self._force_project_mode
 
+    def set_force_project_mode(self, enabled: bool) -> None:
+        """切换强制项目模式；项目模式进入与退出时调用。"""
+        self._force_project_mode = bool(enabled)
+
     def decide(self, classification: Classification) -> RetrievalDecision:
         """给出是否检索的决策结果。
 

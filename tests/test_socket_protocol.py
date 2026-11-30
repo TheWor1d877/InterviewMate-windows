@@ -202,12 +202,30 @@ def test_actions_tuple_matches_frozen_values() -> None:
         "voice-stop",
         "screenshot",
         "project-mode-toggle",
+        "project-mic-toggle",
+        "project-send-question",
         "context-view-toggle",
         "context-clear",
         "stop",
         "status",
         "warmup",
     )
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "project-mode-toggle",
+        "project-mic-toggle",
+        "project-send-question",
+        "context-view-toggle",
+        "context-clear",
+    ],
+)
+def test_decode_request_accepts_project_actions(action: str) -> None:
+    """项目模式的新旧动作都被解码接受。"""
+    request = decode_request(encode_request(action))
+    assert request.action == action
 
 
 # --------------------------------------------------------------------------

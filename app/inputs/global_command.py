@@ -13,8 +13,10 @@ action 与内部动作的对应：
 | ``voice-start`` | ``voice_start`` | 按住开始：开始语音采集，已在采集时忽略 |
 | ``voice-stop`` | ``voice_stop`` | 按住停止：停止采集并冲刷最终文本提交，没在采集时忽略 |
 | ``screenshot`` | ``screenshot`` | 触发一次截图 |
-| ``project-mode-toggle`` | ``project_mode_toggle`` | 切换项目模式，可能触发模型懒加载 |
-| ``context-view-toggle`` | ``context_view_toggle`` | 切换上下文视图显示/切回 |
+| ``project-mode-toggle`` | ``project_mode_toggle`` | 进出项目模式，进入时只预加载两路 ASR，不开流 |
+| ``project-mic-toggle`` | ``project_mic_toggle`` | 项目模式下开始/结束采集 |
+| ``project-send-question`` | ``project_send_question`` | 项目模式下发送对话日志的最后一句，不限角色 |
+| ``context-view-toggle`` | ``context_view_toggle`` | 项目模式下开关上下文视图，只由界面按钮触发 |
 | ``context-clear`` | ``context_clear`` | 清空上下文，重开一轮 |
 | ``stop`` | ``stop`` | 只停语音采集并请求主进程退出，不取消在跑的模型请求 |
 | ``status`` | ``status`` | 返回当前状态 |
@@ -42,6 +44,8 @@ __all__ = [
     "ACTION_VOICE_STOP",
     "ACTION_SCREENSHOT",
     "ACTION_PROJECT_MODE_TOGGLE",
+    "ACTION_PROJECT_MIC_TOGGLE",
+    "ACTION_PROJECT_SEND_QUESTION",
     "ACTION_CONTEXT_VIEW_TOGGLE",
     "ACTION_CONTEXT_CLEAR",
     "ACTION_STOP",
@@ -62,6 +66,8 @@ ACTION_VOICE_START: str = "voice_start"
 ACTION_VOICE_STOP: str = "voice_stop"
 ACTION_SCREENSHOT: str = "screenshot"
 ACTION_PROJECT_MODE_TOGGLE: str = "project_mode_toggle"
+ACTION_PROJECT_MIC_TOGGLE: str = "project_mic_toggle"
+ACTION_PROJECT_SEND_QUESTION: str = "project_send_question"
 ACTION_CONTEXT_VIEW_TOGGLE: str = "context_view_toggle"
 ACTION_CONTEXT_CLEAR: str = "context_clear"
 ACTION_STOP: str = "stop"
@@ -75,6 +81,8 @@ ACTION_TO_INTERNAL: dict[str, str] = {
     "voice-stop": ACTION_VOICE_STOP,
     "screenshot": ACTION_SCREENSHOT,
     "project-mode-toggle": ACTION_PROJECT_MODE_TOGGLE,
+    "project-mic-toggle": ACTION_PROJECT_MIC_TOGGLE,
+    "project-send-question": ACTION_PROJECT_SEND_QUESTION,
     "context-view-toggle": ACTION_CONTEXT_VIEW_TOGGLE,
     "context-clear": ACTION_CONTEXT_CLEAR,
     "stop": ACTION_STOP,

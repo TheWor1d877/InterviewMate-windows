@@ -1,15 +1,16 @@
 ﻿; InterviewMate 全局热键（AutoHotkey v2）
 ;
 ; F7 截图并立即提交；F8 按住说话：按下开始录音，松开停止并提交最终文本；
-; F9 项目模式开关；F10 上下文视图显示/切回；F11 清空上下文、重开一轮。
-; 六个动作都通过
+; F9 进出项目模式（进入只预加载两路 ASR，不开流）；F10 项目模式下开始/结束采集；
+; F11 项目模式下发送对话日志的最后一句。六个动作都通过
 ;   python -m app.cli hotkey voice-start
 ;   python -m app.cli hotkey voice-stop
 ;   python -m app.cli hotkey screenshot
 ;   python -m app.cli hotkey project-mode-toggle
-;   python -m app.cli hotkey context-view-toggle
-;   python -m app.cli hotkey context-clear
+;   python -m app.cli hotkey project-mic-toggle
+;   python -m app.cli hotkey project-send-question
 ; 通知正在运行的主进程，主进程不在时 CLI 自己返回 E_SOCKET，不影响输入。
+; 上下文视图不占热键，改由界面按钮进入。
 ;
 ; 用法：安装 AutoHotkey v2 后双击本脚本即可常驻；interviewmate.cmd start
 ; 会自动尝试拉起。热键全局无条件注册：AHK 在跑时界面会短路自己的截图
@@ -71,9 +72,9 @@ NotifyFailureOnce(message) {
 ; 按下分支先发一次 start 再用 KeyWait 等到松开，按住期间键盘自动重复
 ; 触发的 down 事件因 #MaxThreadsPerHotkey 1 被丢弃，不会连发 voice-start；
 ; 松开由独立的 F8 up 热键接住（down 与 up 是两个热键，各有自己的线程槽），
-; 发出 voice-stop。这对动作 AHK 不感知模式：普通模式主进程按采集解释，
-; 项目模式主进程把同一对动作解释成「截取窗口开/关」。
-; F7 截图、F9 项目模式开关、F10 上下文视图切换、F11 清空上下文，
+; 发出 voice-stop。这对动作只管普通模式的按住说话；项目模式的采集由
+; F10 的 project-mic-toggle 启停，两套动作互不顶替。
+; F7 截图、F9 进出项目模式、F10 启停采集、F11 发送最后一句，
 ; 都是按一下触发一次。
 F8::
 {
@@ -83,5 +84,5 @@ F8::
 F8 up::RunHotkey("voice-stop")
 F7::RunHotkey("screenshot")
 F9::RunHotkey("project-mode-toggle")
-F10::RunHotkey("context-view-toggle")
-F11::RunHotkey("context-clear")
+F10::RunHotkey("project-mic-toggle")
+F11::RunHotkey("project-send-question")

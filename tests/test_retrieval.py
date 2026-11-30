@@ -32,6 +32,7 @@ from app.retrieval.dify_retriever import (
 from app.retrieval.retrieval_models import RetrievalOutcome, RetrievalResult
 from app.utils import logger as logger_module
 from app.utils.logger import Redactor
+from app.utils.timing import default_recorder
 
 # 假服务基址，与《接口契约》Dify 检索端点与鉴权一节一样带 /v1 前缀
 _BASE_URL = "https://dify.example.com/v1"
@@ -342,6 +343,35 @@ async def test_api_key_not_in_logs(log_lines: _ListHandler) -> None:
 
     assert log_lines.lines
     assert all(_API_KEY not in line for line in log_lines.lines)
+
+
+# --------------------------------------------------------------------------
+# 保活
+# --------------------------------------------------------------------------
+
+
+async def test_warm_posts_single_fragment_and_skips_latency() -> None:
+    """保活只取一条片段，且不计入检索耗时指标。"""
+    recorder = default_recorder()
+    before = len(recorder.samples("retrieval_latency"))
+    transport = _FakeTransport(TransportResponse(200, _ok_body([])))
+    retriever = _make_retriever(transport, top_k=6)
+
+    await retriever.warm()
+
+    payload = transport.calls[0]["payload"]
+    assert payload["query"] == "warmup"
+    assert payload["retrieval_model"]["top_k"] == 1
+    assert len(recorder.samples("retrieval_latency")) == before
+
+
+async def test_warm_maps_transport_failure_to_dify_error() -> None:
+    """保活失败按检索异常上报，由调用方决定状态栏。"""
+    transport = _FakeTransport(error=TransportError("连不上"))
+    retriever = _make_retriever(transport)
+
+    with pytest.raises(DifyResponseError):
+        await retriever.warm()
 
 
 # --------------------------------------------------------------------------

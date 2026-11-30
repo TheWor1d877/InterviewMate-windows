@@ -204,10 +204,16 @@ class OpenAICompatClient:
         :raises ModelStreamError: 其它 HTTP 错误、响应不是合法 JSON 或结构对不上。
         """
         url = self._build_url("/chat/completions")
+        # 思考开关与推理强度和主回答流式请求保持一致：不带的话推理型模型
+        # 会把推理 token 算进 max_tokens，正文可能被挤成空串，见
+        # :meth:`_build_payload`。
+        settings = self._config.model
         payload = {
-            "model": self._config.model.name,
+            "model": settings.name,
             "messages": messages,
             "stream": False,
+            "thinking": {"type": settings.thinking},
+            "reasoning_effort": settings.reasoning_effort,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }

@@ -34,7 +34,7 @@ F8 按住说话由 AHK 全局热键（``scripts/windows/hotkeys.ahk``）承担�
 
 M7 起三种输入汇到一条路：:func:`build_input_router` 造输入路由器，
 手工输入回车、语音最终文本、截图都交给它，提交回调指向问题管理器，
-见《8-集成与验收》三种输入的汇合一节。socket 的七个动作由
+见《8-集成与验收》三种输入的汇合一节。socket 的动作由
 :class:`~app.inputs.global_command.GlobalCommandDispatcher` 统一分发，
 :func:`build_handlers` 只是它的薄封装。MODEL 字段由问题管理器的状态回调
 更新，不再写死，见《2-骨架与配置》状态字段取值表。
@@ -42,12 +42,13 @@ M7 起三种输入汇到一条路：:func:`build_input_router` 造输入路由�
 项目模式的装配也在这里：:func:`run_main` 组装 :class:`DialogueLog` 与
 :class:`~app.audio.project_mode.ProjectModeController`（双流各自一个独立的
 FunASR 引擎实例，采集走平台 WASAPI 后端），对话日志全文作为上下文视图的
-数据源挂到界面。socket 的十个动作由分发器统一分发：``project-mode-toggle``
-切换项目模式并把 F10 切到上下文视图，``context-view-toggle`` 切换上下文
-视图，``context-clear`` 封存当前对话日志并重开一轮。项目模式运行中 F8 的
-语义变成截取面试官问题：按下开窗口、松开把窗口内的面试官语句标成问题并
-提交，提交时把对话日志 ``recent_text()`` 作为 ``dialogue_context`` 传给
-问题管理器，user 消息按「对话日志 → 本轮问题 → 检索内容」的顺序拼装，
+数据源挂到界面。socket 的十二个动作由分发器统一分发：``project-mode-toggle``
+只切换项目模式并预加载两路引擎，``project-mic-toggle`` 只启停两路采集，
+``project-send-question`` 取对话日志最后一句连同挂着的截图一起提交，
+``context-view-toggle`` 切换上下文视图，``context-clear`` 封存当前对话日志
+并重开一轮。项目模式里 F7 只把截图挂到待发送项，由 F11 一起提交；F8 已退役。
+提交时把对话日志 ``recent_text()`` 作为 ``dialogue_context`` 传给问题管理器，
+user 消息按「对话日志 → 本轮问题 → 检索内容」的顺序拼装，
 见《5-语音输入与流式ASR》项目模式一节。
 
 平台相关的能力（截图、音频、进程通信、进程存活探测、编译器）都走
@@ -89,7 +90,7 @@ from app.audio.funasr_engine import (
     STATE_READY,
     FunASREngine,
 )
-from app.audio.project_mode import ProjectModeController
+from app.audio.project_mode import ProjectModeController as DualStreamProjectController
 from app.audio.sensevoice_engine import SenseVoiceEngine
 from app.config import (
     DEFAULT_CONFIG_PATH,
@@ -98,7 +99,7 @@ from app.config import (
     load_config,
     missing_required_env,
 )
-from app.core.event_bus import EventBus
+from app.core.event_bus import DialoguePartial, DialogueSentence, EventBus
 from app.core.exceptions import (
     AudioDeviceError,
     ConfigError,
@@ -115,11 +116,13 @@ from app.core.question_manager import (
     RetrievalFunc,
     SourcesCallback,
 )
-from app.dialogue.dialogue_log import DialogueLog
+from app.dialogue.dialogue_log import ROLE_INTERVIEWER, ROLE_SELF, DialogueLog
 from app.inputs.global_command import (
     ACTION_CONTEXT_CLEAR,
     ACTION_CONTEXT_VIEW_TOGGLE,
+    ACTION_PROJECT_MIC_TOGGLE,
     ACTION_PROJECT_MODE_TOGGLE,
+    ACTION_PROJECT_SEND_QUESTION,
     ACTION_SCREENSHOT,
     ACTION_STATUS,
     ACTION_STOP,
@@ -136,6 +139,7 @@ from app.inputs.global_hotkeys import (
 )
 from app.inputs.hotkey_controller import RESULT_IGNORED, HotkeyController
 from app.inputs.input_router import InputRouter
+from app.inputs.project_controller import ProjectCoreAdapter, ProjectModeController
 from app.llm.openai_compat_client import OpenAICompatClient
 from app.llm.mock_client import MockClient
 from app.llm.prompt_manager import PromptManager
@@ -183,11 +187,13 @@ __all__ = [
     "BASE_PACKAGES",
     "ASR_PACKAGES",
     "VOICE_TOGGLE_DEBOUNCE_SECONDS",
+    "DIFY_KEEPALIVE_SECONDS",
     "TUI_LOG_FILENAME",
     "ProbeResult",
     "MainState",
     "RetrievalChain",
     "VoiceChain",
+    "ProjectChain",
     "resolve_config_path",
     "load_app_config",
     "required_packages",
@@ -196,6 +202,7 @@ __all__ = [
     "probe_audio_devices",
     "probe_screenshot_interface",
     "select_client",
+    "select_classifier_client",
     "select_retriever",
     "select_asr_engine",
     "select_final_refiner",
@@ -204,7 +211,7 @@ __all__ = [
     "assemble_manager",
     "assemble_retrieval",
     "assemble_voice",
-    "assemble_project_mode",
+    "assemble_project",
     "assemble_screenshot_manager",
     "assemble_global_hotkeys",
     "build_input_router",
@@ -212,6 +219,7 @@ __all__ = [
     "metrics_payload",
     "close_client",
     "close_retrieval",
+    "keep_dify_warm",
     "build_handlers",
     "run_main",
     "start_process",
@@ -243,6 +251,10 @@ VOICE_EMPTY_HINT: str = "识别失败，没有听到内容"
 # 见 :meth:`MainState.toggle_voice_capture`。
 # 用单调时钟计时，不会被系统时间调整影响。
 VOICE_TOGGLE_DEBOUNCE_SECONDS: float = 0.4
+
+# Dify 定时保活的间隔（秒）：预热之后每 30 秒发一次 top_k=1 的轻量检索，
+# 把连接与检索模型留在热状态，见 :func:`keep_dify_warm`。
+DIFY_KEEPALIVE_SECONDS: float = 30.0
 
 # TUI 运行时的日志文件名：界面占着终端，日志只追加落盘，不写 stderr。
 # 相对路径按仓库根解析，最终文件是 ``logs/interviewmate.log``。
@@ -499,14 +511,10 @@ class MainState:
         self._retrieval: RetrievalChain | None = None
         self._voice: VoiceChain | None = None
         self._input_router: InputRouter | None = None
-        # 项目模式链路：双流转写控制器、对话日志与项目模式的问题提交回调，
+        self._project_chain: ProjectChain | None = None
+        # 项目模式界面状态：项目模式开关、采集状态与待发送截图都在它身上，
         # 见《5-语音输入与流式ASR》项目模式一节
-        self._project_controller: Any | None = None
-        self._dialogue_log: DialogueLog | None = None
-        self._project_submit: Callable[[str], Awaitable[None]] | None = None
-        self._project_submit_tasks: list[asyncio.Task[None]] = []
-        # 进入项目模式前 F10 绑的 action（普通模式是 reanalyze），退出时恢复
-        self._context_view_key_action: str | None = None
+        self._project = ProjectModeController()
         # 语音开关去抖：窗口与上次 toggle 的时刻（单调时钟，单位秒）
         self._voice_toggle_debounce: float = max(
             0.0, float(voice_toggle_debounce_seconds)
@@ -515,6 +523,9 @@ class MainState:
             voice_toggle_clock if voice_toggle_clock is not None else time.monotonic
         )
         self._last_voice_toggle_at: float | None = None
+        # 进出项目模式与采集启停各自串行，连按两下不会交叉
+        self._project_switch_lock = asyncio.Lock()
+        self._project_mic_lock = asyncio.Lock()
 
     def set_model_state(self, value: str) -> None:
         """更新 MODEL 字段。
@@ -594,28 +605,166 @@ class MainState:
         """
         self._input_router = router
 
-    def attach_project_mode(
-        self,
-        controller: Any,
-        dialogue_log: DialogueLog,
-        submit: Callable[[str], Awaitable[None]],
-    ) -> None:
-        """记住项目模式链路，socket 动作与 F8 分派靠它。
-
-        :param controller: 双流转写控制器。
-        :param dialogue_log: 对话日志，上下文视图与请求拼装的数据源。
-        :param submit: 项目模式的问题提交回调，参数是窗口内截取的问题文本。
-        """
-        self._project_controller = controller
-        self._dialogue_log = dialogue_log
-        self._project_submit = submit
-        log_event("main.project_mode.attached", "项目模式链路已挂到主进程状态上")
+    def set_project_chain(self, chain: "ProjectChain") -> None:
+        """接入 M4 双流核心与 M5 界面状态。"""
+        self._project_chain = chain
+        self._project = chain.ui
+        chain.ui.set_adapter(chain.adapter)
+        self._sync_question_project_mode()
+        if self._app is not None:
+            attach = getattr(self._app, "attach_project_controller", None)
+            if attach is not None:
+                attach(chain.ui)
+            attach_actions = getattr(self._app, "attach_project_actions", None)
+            if attach_actions is not None:
+                attach_actions(
+                    lambda: self.project_action(ACTION_PROJECT_MODE_TOGGLE),
+                    lambda: self.project_action(ACTION_PROJECT_MIC_TOGGLE),
+                    lambda: self.project_action(ACTION_PROJECT_SEND_QUESTION),
+                    self.capture_screenshot,
+                )
 
     @property
-    def project_mode_running(self) -> bool:
-        """项目模式的双流转写是否开着，链路没装时是 False。"""
-        controller = self._project_controller
-        return controller is not None and controller.is_running()
+    def project(self) -> ProjectModeController:
+        """M5 项目模式状态。"""
+        return self._project
+
+    def _sync_question_project_mode(self) -> None:
+        """把项目模式同步给问题管理器：项目内不调分类模型，全部检索。"""
+        chain = self._project_chain
+        manager = getattr(chain, "manager", None) if chain is not None else None
+        setter = getattr(manager, "set_project_mode", None)
+        if callable(setter):
+            setter(self._project.project_mode)
+
+    def acknowledge(self, action: str) -> None:
+        """触发动作时立即显示 ACK。"""
+        callback = getattr(self._app, "acknowledge_action", None)
+        if callback is not None:
+            callback(action)
+
+    async def project_action(self, action: str) -> dict[str, Any]:
+        """执行项目模式、采集启停、发送上一句、上下文视图与清空动作。"""
+        self.acknowledge(action)
+        if action == ACTION_PROJECT_MODE_TOGGLE:
+            async with self._project_switch_lock:
+                if self._project.project_mode:
+                    await self._stop_project_core()
+                    self._project.toggle_project_mode()
+                    self._sync_question_project_mode()
+                else:
+                    self._project.toggle_project_mode()
+                    self._sync_question_project_mode()
+                    try:
+                        await self._start_project_core()
+                    except Exception:
+                        self._project.toggle_project_mode()
+                        self._sync_question_project_mode()
+                        await self._stop_project_core()
+                        raise
+                    if self._project_chain is None or not self._project_chain.core.is_preloaded():
+                        self._project.toggle_project_mode()
+                        self._sync_question_project_mode()
+                        self.audio_on = False
+                        self.asr_state = STATE_ERROR
+                        await self.publish_status()
+                        return {"result": "error", "project_mode": False}
+                return {"result": "ok", "project_mode": self._project.project_mode}
+        if action == ACTION_PROJECT_MIC_TOGGLE:
+            if not self._project.project_mode:
+                return await self._reanalyze_current_question(action)
+            return await self.capture_project_question_fallback()
+        if action == ACTION_PROJECT_SEND_QUESTION:
+            if not self._project.project_mode or self._project_chain is None:
+                return {"result": "unavailable", "action": action}
+            chain = self._project_chain
+            was_running = chain.core.is_running()
+            result = await chain.send_last_question()
+            if was_running:
+                # F11 在采集中会先停采集，状态栏跟着回到 off 与 ready
+                self.audio_on = False
+                self.asr_state = STATE_READY
+                await self.publish_status()
+            return result
+        if action == ACTION_CONTEXT_VIEW_TOGGLE:
+            if not self._project.project_mode:
+                return await self._reanalyze_current_question(action)
+            await self._project.refresh_context()
+            return self._project.toggle_context_view()
+        if action == ACTION_CONTEXT_CLEAR:
+            return await self.clear_project_context()
+        return {"result": "unknown-action", "action": action}
+
+    async def _reanalyze_current_question(self, action: str) -> dict[str, Any]:
+        """普通模式下的重新分析：F10 与上下文视图动作共用的降级路径。"""
+        method = getattr(getattr(self._app, "manager", None), "reanalyze", None)
+        if method is None:
+            return {"result": "unavailable", "action": action}
+        result = method()
+        if inspect.isawaitable(result):
+            await result
+        return {"result": "ok", "action": "reanalyze"}
+
+    async def _start_project_core(self) -> None:
+        """进入项目模式：只预加载两路引擎，不开采集流。"""
+        chain = self._project_chain
+        if chain is None:
+            return
+        await chain.core.preload()
+        self.audio_on = False
+        self.asr_state = STATE_READY if chain.core.is_preloaded() else STATE_ERROR
+        await self.publish_status(hint="项目模式：按 F10 开始采集")
+
+    async def _stop_project_core(self) -> None:
+        """退出项目模式：停采集并冲刷，不提交，挂着的截图一并丢掉。"""
+        chain = self._project_chain
+        if chain is not None:
+            await chain.core.stop()
+            chain.question_image = ""
+            self._project.clear_pending_image()
+        self.audio_on = False
+        self.asr_state = STATE_READY
+        await self.publish_status(hint="")
+
+    async def clear_project_context(self) -> dict[str, Any]:
+        """一次性清空项目上下文：转写、临时转写、日志会话与 M4 上下文。
+
+        挂着的截图属于待发送内容，清空时一并丢掉。
+        """
+        self.acknowledge("context-clear")
+        chain = self._project_chain
+        if chain is not None:
+            chain.question_image = ""
+            self._project.clear_pending_image()
+        return await self._project.clear_all()
+
+    async def capture_project_question_fallback(self) -> dict[str, Any]:
+        """项目模式 F10：第一次按下开始两路采集，第二次按下停止并冲刷。
+
+        只管理音频：不提交问题，也不碰待发送的截图。停止时冲刷出的
+        尾部句子留在对话日志里，取句与提交由 F11 负责。只串行化状态判断
+        与启停，两次按键不会交叉。
+        """
+        chain = self._project_chain
+        if chain is None or not chain.core.is_preloaded():
+            return {"result": "unavailable"}
+        async with self._project_mic_lock:
+            if chain.core.is_running():
+                await chain.core.stop()
+                self.audio_on = False
+                self.asr_state = STATE_READY
+                await self.publish_status(hint="已停止采集，按 F11 发送")
+                return {"result": "stopped"}
+            await chain.core.start()
+            if not chain.core.is_running():
+                self.audio_on = False
+                self.asr_state = STATE_ERROR
+                await self.publish_status(hint="音频启动失败")
+                return {"result": "error"}
+            self.audio_on = True
+            self.asr_state = STATE_READY
+            await self.publish_status(hint="采集中，再按 F10 结束，F11 发送")
+            return {"result": "started"}
 
     def set_screenshot_manager(self, screenshot_manager: ScreenshotManager) -> None:
         """记住截图管理器，界面起来之后由装配层塞进来。
@@ -699,6 +848,28 @@ class MainState:
             "note": _voice_note(result),
         }
 
+    def _ignored_in_project_mode(self, action: str) -> dict[str, Any]:
+        """项目模式下语音键已退役：记一条 DEBUG 并返回忽略结果。
+
+        F8 在项目模式里没有语义，收题改由 F10 启停本题采集负责；
+        这里不动采集状态，普通模式的行为不受影响。
+
+        :param action: 触发这次动作的内部动作名，只用于日志。
+        """
+        log_event(
+            "main.voice.project_ignored",
+            "项目模式不再用 F8 收题，改用 F10 启停本题采集",
+            level="DEBUG",
+            action=action,
+        )
+        return {
+            "audio": AUDIO_STATE_ON if self.audio_on else AUDIO_STATE_OFF,
+            "asr": self.asr_state,
+            "result": RESULT_IGNORED,
+            "text": self.last_voice_text,
+            "note": "项目模式忽略 F8，用 F10 启停本题采集",
+        }
+
     async def _apply_voice_result(self, result: str, final_seq_before: int) -> None:
         """按动作结果更新状态字段、录音会话与状态栏。
 
@@ -748,14 +919,13 @@ class MainState:
         按住路径不走去抖：按键重复时靠 ``is_running`` 判断，
         不会在按住期间反复开流。
 
-        项目模式运行中 F8 的语义变成截取面试官问题：按下开始截取窗口，
-        不碰普通语音采集的那一套状态，
-        见《5-语音输入与流式ASR》项目模式一节。
+        项目模式里 F8 已退役：收题改由 F10 启停本题采集、F11 发送最后一句，
+        这里只返回忽略结果，见《5-语音输入与流式ASR》项目模式一节。
 
         :returns: 动作结果，字段有 ``audio``、``asr``、``result``、``text`` 与 ``note``。
         """
-        if self.project_mode_running:
-            return await self._project_voice_start()
+        if self._project.project_mode:
+            return self._ignored_in_project_mode("voice-hold-start")
         voice = self._voice
         if voice is None:
             # 语音链路还没装好：没有采集可开关，状态字段不动
@@ -801,14 +971,13 @@ class MainState:
         没在采集时是空操作，直接返回忽略结果，不碰采集器；
         停止时的结果处理与切换路径共用 :meth:`_apply_voice_result`。
 
-        项目模式运行中 F8 的语义变成截取面试官问题：松开把窗口内的
-        面试官语句标成问题，问题非空时放后台走问题提交链，
-        见《5-语音输入与流式ASR》项目模式一节。
+        项目模式运行中 F8 已退役：收题改由 F10 启停本题采集、F11 发送最后一句，
+        这里只返回忽略结果，见《5-语音输入与流式ASR》项目模式一节。
 
         :returns: 动作结果，字段有 ``audio``、``asr``、``result``、``text`` 与 ``note``。
         """
-        if self.project_mode_running:
-            return await self._project_voice_stop()
+        if self._project.project_mode:
+            return self._ignored_in_project_mode("voice-hold-stop")
         voice = self._voice
         if voice is None or not voice.audio_manager.is_running:
             log_event(
@@ -833,308 +1002,6 @@ class MainState:
             "text": self.last_voice_text,
             "note": _voice_note(result),
         }
-
-    # ------------------------------------------------------------------
-    # 项目模式，见《5-语音输入与流式ASR》项目模式一节
-    # ------------------------------------------------------------------
-    async def _project_voice_start(self) -> dict[str, Any]:
-        """项目模式下按下 F8：开始截取面试官问题的窗口。
-
-        只开截取窗口，不碰普通语音采集的状态字段；
-        窗口没在双流转写里起作用时控制器自己记日志忽略。
-
-        :returns: 动作结果，字段与普通模式的结构一致。
-        """
-        controller = self._project_controller
-        if controller is not None:
-            await controller.open_question_window()
-        return {
-            "audio": AUDIO_STATE_OFF,
-            "asr": self.asr_state,
-            "result": "started",
-            "text": "",
-            "note": "项目模式：开始截取面试官问题",
-        }
-
-    async def _project_voice_stop(self) -> dict[str, Any]:
-        """项目模式下松开 F8：窗口内的面试官语句标成问题并提交。
-
-        问题文本非空时放后台走问题提交链：提交回调会把对话日志
-        ``recent_text()`` 一并带给问题管理器，提交动作不等整条
-        模型流结束。窗口里没有面试官语句时不提交。
-
-        :returns: 动作结果，字段与普通模式的结构一致。
-        """
-        controller = self._project_controller
-        text = ""
-        if controller is not None:
-            text = (await controller.close_question_window()).strip()
-        if text:
-            self._spawn_project_submit(text)
-        return {
-            "audio": AUDIO_STATE_OFF,
-            "asr": self.asr_state,
-            "result": "stopped",
-            "text": text,
-            "note": (
-                "项目模式：面试官问题已提交"
-                if text
-                else "项目模式：窗口内没有面试官语句，不提交"
-            ),
-        }
-
-    def _spawn_project_submit(self, text: str) -> None:
-        """把项目模式的问题提交放后台跑，不占住按住停止的流程。
-
-        :param text: 窗口内截取的问题文本。
-        """
-        submit = self._project_submit
-        if submit is None:
-            log_event(
-                "main.project_mode.submit_unavailable",
-                "项目模式的提交回调还没装好，问题不提交",
-                level="WARNING",
-            )
-            return
-        _spawn_submit(lambda: submit(text), self._project_submit_tasks)
-
-    async def toggle_project_mode(self) -> dict[str, Any]:
-        """切换项目模式：没开就启动双流转写，开着就停掉。
-
-        启动成功后界面切到项目模式（状态栏、提示栏、双路临时区）
-        并把 F10 切到上下文视图；退出时恢复 F10 原绑定。
-        两路采集都没起来时视为启动失败，界面不切换，也不动键位。
-
-        :returns: 动作结果，字段有 ``result``、``running``，成功启动时带 ``session_id``。
-        """
-        controller = self._project_controller
-        if controller is None:
-            log_event(
-                "main.project_mode.unavailable",
-                "项目模式链路还没装好，忽略这次切换",
-                level="WARNING",
-            )
-            return {"result": "ignored", "running": False, "note": "项目模式链路还没装好"}
-        if controller.is_running():
-            await controller.stop()
-            self._apply_project_mode_ui(False)
-            return {"result": "stopped", "running": False}
-        await controller.start()
-        if not controller.is_running():
-            # 两路采集都没起来：控制器记了日志，这里不让界面切模式
-            return {
-                "result": "failed",
-                "running": False,
-                "note": "项目模式启动失败，原因见日志",
-            }
-        self._apply_project_mode_ui(True)
-        return {
-            "result": "started",
-            "running": True,
-            "session_id": controller.session_id or "",
-        }
-
-    def _apply_project_mode_ui(self, enabled: bool) -> None:
-        """把项目模式开关同步到界面：模式显示与 F10 键位一起切。
-
-        :param enabled: 是否进入项目模式。
-        """
-        controller = self._project_controller
-        app = self._app
-        if app is None:
-            return
-        setter = getattr(app, "set_project_mode", None)
-        if setter is not None:
-            session_id = controller.session_id if enabled else None
-            try:
-                setter(enabled, session_id=session_id)
-            except Exception as exc:
-                log_event(
-                    "main.project_mode.ui_failed",
-                    f"项目模式显示切换失败：{exc}",
-                    level="WARNING",
-                    error=str(exc),
-                )
-        self._toggle_context_view_key(app, enabled)
-
-    def _toggle_context_view_key(self, app: Any, enabled: bool) -> None:
-        """项目模式激活时把 F10 切到上下文视图，退出时恢复原绑定。
-
-        原绑定进入前记下来（普通模式是 reanalyze），退出时恢复。
-        动态换绑要对当前 screen 做才生效：Textual 的按键查找链里
-        screen 的绑定优先于 app 的绑定，只改 app 的绑定表时 screen 里
-        复制的旧绑定仍会先命中。界面自己维护的键位记录
-        （``hotkey_bindings``）一起同步，状态查询看到的与实际生效的
-        键位一致，见《5-语音输入与流式ASR》项目模式一节。
-
-        :param app: Textual 应用实例。
-        :param enabled: 是否进入项目模式。
-        """
-        key = "f10"
-        if enabled:
-            original = ""
-            bindings = getattr(app, "hotkey_bindings", None)
-            if isinstance(bindings, dict):
-                original = str(bindings.get(key) or "")
-            self._context_view_key_action = original or None
-            action = "toggle_context_view"
-        else:
-            original = self._context_view_key_action or "reanalyze"
-            self._context_view_key_action = None
-            action = original
-        self._bind_key_on_screen(app, key, action)
-        self._sync_hotkey_record(app, key, action)
-        if enabled:
-            log_event("main.project_mode.key", "F10 已切到上下文视图", context_view=True)
-        else:
-            log_event(
-                "main.project_mode.key",
-                "F10 已恢复原绑定",
-                context_view=False,
-                action=original,
-            )
-
-    @staticmethod
-    def _bind_key_on_screen(app: Any, key: str, action: str) -> None:
-        """把一个键换绑到 app 与当前 screen。
-
-        Textual 的按键查找链里 screen 的绑定优先，动态换绑要连 screen
-        的绑定表一起改。两点实现细节：
-
-        - screen 层的 action 用 ``app.`` 前缀：screen 级绑定的
-          namespace 是 screen 对象，而这些界面 action 方法都定义在
-          App 类上，不带前缀时 action 在 screen 上解析不到，
-          会落到 app 层绑定列表里的旧绑定；
-        - screen 层直接替换该键的绑定列表：``BindingsMap.bind`` 是
-          追加语义，进出项目模式反复切换会残留旧绑定，
-          先到先得会让恢复失效。
-
-        界面还没挂载时只绑 app，此时也没有按键要处理。
-
-        :param app: Textual 应用实例。
-        :param key: 键名。
-        :param action: 该键现在对应的 action 名。
-        """
-        app.bind(key, action, show=False)
-        try:
-            screen = app.screen
-        except Exception:
-            # 界面还没挂载，没有 screen 可绑
-            return
-        try:
-            from textual.binding import Binding
-
-            screen._bindings.key_to_bindings[key] = [
-                Binding(key, f"app.{action}", "", show=False)
-            ]
-            screen.refresh_bindings()
-        except Exception as exc:
-            log_event(
-                "main.project_mode.key_failed",
-                f"screen 级键位切换失败：{exc}",
-                level="WARNING",
-                error=str(exc),
-                key=key,
-                action=action,
-            )
-
-    @staticmethod
-    def _sync_hotkey_record(app: Any, key: str, action: str) -> None:
-        """把键位变化同步进界面自己维护的绑定记录。
-
-        记录字典不是 Textual 的绑定表，只是 ``hotkey_bindings`` 属性
-        背后的展示用快照；界面没有这个记录时跳过，不影响实际键位。
-
-        :param app: Textual 应用实例。
-        :param key: 键名。
-        :param action: 该键现在对应的 action 名。
-        """
-        record = getattr(app, "_hotkey_bindings", None)
-        if isinstance(record, dict):
-            record[key] = action
-
-    def toggle_context_view(self) -> dict[str, Any]:
-        """切换上下文视图，F10 在项目模式下的实际行为。
-
-        :returns: 动作结果，带切换后的视图状态。
-        """
-        app = self._app
-        action = (
-            getattr(app, "action_toggle_context_view", None)
-            if app is not None
-            else None
-        )
-        if action is None:
-            return {
-                "result": "ignored",
-                "context_view_open": False,
-                "note": "界面还没起来，没有上下文视图可切换",
-            }
-        try:
-            action()
-        except Exception as exc:
-            log_event(
-                "main.context_view.failed",
-                f"上下文视图切换失败：{exc}",
-                level="WARNING",
-                error=str(exc),
-            )
-            return {
-                "result": "failed",
-                "context_view_open": bool(getattr(app, "context_view_open", False)),
-                "note": str(exc),
-            }
-        return {
-            "result": "toggled",
-            "context_view_open": bool(getattr(app, "context_view_open", False)),
-        }
-
-    def clear_dialogue_context(self) -> dict[str, Any]:
-        """清空对话上下文，重开一轮：日志封存重开，界面跟着刷新。
-
-        :returns: 动作结果，带新会话 ID。
-        """
-        dialogue_log = self._dialogue_log
-        if dialogue_log is None:
-            return {
-                "result": "ignored",
-                "session_id": "",
-                "note": "对话日志还没装好",
-            }
-        session_id = dialogue_log.clear()
-        app = self._app
-        clearer = getattr(app, "clear_dialogue", None) if app is not None else None
-        if clearer is not None:
-            try:
-                clearer()
-            except Exception as exc:
-                log_event(
-                    "main.dialogue.clear_ui_failed",
-                    f"界面刷新失败：{exc}",
-                    level="WARNING",
-                    error=str(exc),
-                )
-        return {"result": "cleared", "session_id": session_id}
-
-    async def stop_project_mode(self) -> None:
-        """停掉项目模式的双流转写，收尾流程用。
-
-        没装链路或没在运行时是空操作；停不下来的异常吃掉只记日志，
-        不影响收尾的其余步骤。
-        """
-        controller = self._project_controller
-        if controller is None or not controller.is_running():
-            return
-        try:
-            await controller.stop()
-        except Exception as exc:
-            log_event(
-                "main.project_mode.stop_failed",
-                f"停止项目模式失败：{exc}",
-                level="WARNING",
-                error=str(exc),
-            )
-        self._apply_project_mode_ui(False)
 
     def _debounce_voice_toggle(self) -> dict[str, Any] | None:
         """把去抖窗口内的重复 toggle 丢掉。
@@ -1196,6 +1063,8 @@ class MainState:
         收尾流程的第一步，见《2-骨架与配置》进程通信一节对 ``stop`` 的描述：
         先停音频采集，再关 HTTP 客户端。
         """
+        if self._project_chain is not None and self._project_chain.core.is_running():
+            await self._stop_project_core()
         voice = self._voice
         if voice is None:
             self.audio_on = False
@@ -1360,9 +1229,10 @@ class MainState:
         }
 
     async def _warmup_asr(self) -> str:
-        """预热 ASR 模型。
+        """预热流式 ASR 与 SenseVoice 精修模型。
 
-        模型加载失败不抛异常：状态标成 error，程序照常往下走，
+        两个模型各自加载、各自记失败：流式 ASR 失败只把状态标成 error，
+        SenseVoice 失败只记日志，都不抛异常、不影响其它预热项，
         见《5-语音输入与流式ASR》FunASR 模型一节。
         """
         voice = self._voice
@@ -1380,6 +1250,17 @@ class MainState:
                 error=str(exc),
             )
             return STATE_ERROR
+        refiner = getattr(voice, "refiner", None)
+        if refiner is not None:
+            try:
+                await refiner.ensure_loaded()
+            except Exception as exc:
+                log_event(
+                    "main.warmup.refiner_failed",
+                    f"SenseVoice 预热失败：{exc}",
+                    level="WARNING",
+                    error=str(exc),
+                )
         return voice.engine.state
 
     async def _warmup_model(self) -> str:
@@ -1459,10 +1340,10 @@ class MainState:
         return len(devices)
 
     async def capture_screenshot(self) -> dict[str, Any]:
-        """做一次截图并提交。
+        """做一次截图：普通模式立即提交，项目模式只挂到待发送项。
 
-        界面起来之后截图管理器已经装好，这时真的采集一张图并提交一次带图请求；
-        界面还没起来时只查接口能不能用，不采集。
+        界面起来之后截图管理器已经装好，这时真的采集一张图；项目模式里只把图
+        挂起来等 F11 一起提交，普通模式直接提交。界面还没起来时只查接口能不能用。
 
         :raises ScreenshotError: 界面还没起来且截图接口不可用。
         """
@@ -1477,7 +1358,26 @@ class MainState:
                 "detail": probe.detail,
                 "note": "界面还没起来，只做能力检查，不落盘存图",
             }
-        # 题面写到右栏顶部：socket 这条路与 TUI 内 F9 是同一个入口，
+        # 项目模式下截图一律挂到待发送项，由 F11 连同最后一句一起提交，
+        # 见《4-截图输入与多模态》截图流程一节
+        chain = self._project_chain
+        if chain is not None and self._project.snapshot().project_mode:
+            image = await screenshot_manager.capture_image()
+            if image is None:
+                return {
+                    "provider": screenshot_manager.backend_name,
+                    "captured": False,
+                    "detail": "截图失败，原因见状态栏提示位",
+                }
+            chain.attach_question_image(image)
+            self._project.set_pending_image(image)
+            await self.publish_status(hint="截图已挂上，按 F11 发送")
+            return {
+                "provider": screenshot_manager.backend_name,
+                "captured": True,
+                "detail": "截图已挂上，等 F11 一起提交",
+            }
+        # 题面写到右栏顶部：socket 这条路与界面里的截图按钮是同一个入口，
         # 见《4-截图输入与多模态》截图流程一节
         app = self._app
         if app is not None:
@@ -1505,12 +1405,13 @@ def build_handlers(state: MainState) -> dict[str, Callable[[Request], Any]]:
     """建 action 到 handler 的映射。
 
     action 取值见《2-骨架与配置》进程通信一节：``voice-toggle``、``voice-start``、
-    ``voice-stop``、``screenshot``、``project-mode-toggle``、``context-view-toggle``、
-    ``context-clear``、``stop``、``status``、``warmup``。
+    ``voice-stop``、``screenshot``、``project-mode-toggle``、``project-mic-toggle``、
+    ``project-send-question``、``context-view-toggle``、``context-clear``、``stop``、
+    ``status``、``warmup``。
     handler 收到请求，返回值当作响应 payload。
 
     分发入口只有一条：:class:`~app.inputs.global_command.GlobalCommandDispatcher`。
-    这里把十个动作注册进去，返回它给 socket 服务端用的 handler 映射；
+    这里把十二个动作注册进去，返回它给 socket 服务端用的 handler 映射；
     未知动作由它兜住，不抛异常，见《8-集成与验收》全局快捷键一节。
 
     :param state: 主进程状态。
@@ -1527,7 +1428,7 @@ def build_handlers(state: MainState) -> dict[str, Callable[[Request], Any]]:
         """按住语音键：开始语音采集。
 
         AHK 的 F8 按下走这个动作，已在采集时忽略。
-        项目模式运行中按状态分派：双流转写开着时是截取窗口的按下，
+        项目模式里 F8 已退役，返回忽略结果，
         见《5-语音输入与流式ASR》项目模式一节。
         """
         return await state.start_voice_capture()
@@ -1536,37 +1437,51 @@ def build_handlers(state: MainState) -> dict[str, Callable[[Request], Any]]:
         """松开语音键：停止采集并冲刷最终文本提交。
 
         AHK 的 F8 松开走这个动作，没在采集时空操作。
-        项目模式运行中按状态分派：双流转写开着时是截取窗口的松开，
+        项目模式里 F8 已退役，返回忽略结果，
         见《5-语音输入与流式ASR》项目模式一节。
         """
         return await state.stop_voice_capture()
 
     async def handle_screenshot(request: Request) -> dict[str, Any]:
-        """触发一次截图并提交。"""
+        """触发一次截图。
+
+        普通模式采集后提交；项目模式下只把图挂到待发送项，等 F11 一起提交。
+        """
         return await state.capture_screenshot()
 
     async def handle_project_mode_toggle(request: Request) -> dict[str, Any]:
-        """切换项目模式：启动或停止双流转写。
+        """切换项目模式：进入只预加载两路引擎，退出停采集。
 
         AHK 的 F9 走这个动作，触发类动作由 socket 先回 ``accepted`` 回执，
         见《5-语音输入与流式ASR》项目模式一节。
         """
-        return await state.toggle_project_mode()
+        return await state.project_action(ACTION_PROJECT_MODE_TOGGLE)
 
-    def handle_context_view_toggle(request: Request) -> dict[str, Any]:
+    async def handle_project_mic_toggle(request: Request) -> dict[str, Any]:
+        """项目模式 F10：只启停两路采集，不提交。
+
+        AHK 的 F10 走这个动作，未进项目模式时降级成重新分析。
+        """
+        return await state.project_action(ACTION_PROJECT_MIC_TOGGLE)
+
+    async def handle_project_send_question(request: Request) -> dict[str, Any]:
+        """项目模式 F11：把对话日志最后一句连同挂着的截图一起提交。
+
+        AHK 的 F11 走这个动作，采集中会先停采集再取句。
+        """
+        return await state.project_action(ACTION_PROJECT_SEND_QUESTION)
+
+    async def handle_context_view_toggle(request: Request) -> dict[str, Any]:
         """切换上下文视图。
 
-        AHK 的 F10（项目模式激活时）走这个动作，同步处理，
+        项目模式下刷新上下文再切视图，普通模式下降级成重新分析，
         返回切换后的视图状态。
         """
-        return state.toggle_context_view()
+        return await state.project_action(ACTION_CONTEXT_VIEW_TOGGLE)
 
-    def handle_context_clear(request: Request) -> dict[str, Any]:
-        """清空对话上下文，重开一轮。
-
-        AHK 的 F11 走这个动作，同步处理，返回新会话 ID。
-        """
-        return state.clear_dialogue_context()
+    async def handle_context_clear(request: Request) -> dict[str, Any]:
+        """清空项目上下文，挂着的截图一并丢掉。"""
+        return await state.project_action(ACTION_CONTEXT_CLEAR)
 
     async def handle_stop(request: Request) -> dict[str, Any]:
         """走收尾流程，退出主进程。
@@ -1575,7 +1490,6 @@ def build_handlers(state: MainState) -> dict[str, Callable[[Request], Any]]:
         见《2-骨架与配置》进程通信一节对 ``stop`` 的描述。
         """
         await state.stop_voice()
-        await state.stop_project_mode()
         state.request_stop()
         return {"stopping": True}
 
@@ -1593,6 +1507,8 @@ def build_handlers(state: MainState) -> dict[str, Callable[[Request], Any]]:
     dispatcher.register(ACTION_VOICE_STOP, handle_voice_stop)
     dispatcher.register(ACTION_SCREENSHOT, handle_screenshot)
     dispatcher.register(ACTION_PROJECT_MODE_TOGGLE, handle_project_mode_toggle)
+    dispatcher.register(ACTION_PROJECT_MIC_TOGGLE, handle_project_mic_toggle)
+    dispatcher.register(ACTION_PROJECT_SEND_QUESTION, handle_project_send_question)
     dispatcher.register(ACTION_CONTEXT_VIEW_TOGGLE, handle_context_view_toggle)
     dispatcher.register(ACTION_CONTEXT_CLEAR, handle_context_clear)
     dispatcher.register(ACTION_STOP, handle_stop)
@@ -1616,6 +1532,23 @@ def select_client(config: AppConfig) -> MockClient | OpenAICompatClient:
         api_key = (os.environ.get("MODEL_API_KEY") or "").strip()
         return OpenAICompatClient(config, api_key)
     return MockClient(config)
+
+
+def select_classifier_client(config: AppConfig) -> OpenAICompatClient:
+    """独立分类模型客户端；未配置时复用主回答模型。
+
+    分类模型的地址、名字与密钥取 ``config.classifier``，
+    不配名字时退回 :func:`select_client` 的客户端，题型判定仍走主模型，
+    见《3-文本输入与流式回答》题型判定一节。
+    """
+    settings = config.classifier
+    if not settings.name:
+        return select_client(config)  # type: ignore[return-value]
+    model = config.model.model_copy(
+        update={"base_url": settings.base_url, "name": settings.name}
+    )
+    classifier_config = config.model_copy(update={"model": model})
+    return OpenAICompatClient(classifier_config, settings.api_key)
 
 
 async def probe_model_capability(
@@ -1661,6 +1594,7 @@ def assemble_manager(
     retrieve: RetrievalFunc | None = None,
     on_sources: SourcesCallback | None = None,
     state: MainState | None = None,
+    classifier_client: MockClient | OpenAICompatClient | None = None,
 ) -> QuestionManager:
     """把问题管理器装配到界面上。
 
@@ -1681,7 +1615,8 @@ def assemble_manager(
 
     ``providers.llm`` 不是 mock 时装配模型题型判定器并注入问题管理器；
     mock 模式传 None，只走同步规则，不发网络请求，
-    见《3-文本输入与流式回答》题型判定一节。
+    见《3-文本输入与流式回答》题型判定一节。判定器用独立的分类客户端
+    ``classifier_client``，超时取 ``config.classifier.timeout``。
 
     :param config: 应用配置。
     :param client: 模型客户端。
@@ -1689,6 +1624,7 @@ def assemble_manager(
     :param retrieve: 发起检索的回调，参数是题面，返回上下文文本与来源条目。
     :param on_sources: 把来源条目送给界面的回调。
     :param state: 主进程状态，给了就把模型状态报给它。
+    :param classifier_client: 题型判定的独立客户端，没给就用主模型客户端。
     :returns: 装配好的问题管理器。
     """
     dispatcher = EventDispatcher(
@@ -1703,7 +1639,10 @@ def assemble_manager(
     # 见《3-文本输入与流式回答》题型判定一节
     llm_classifier: OpenAICompatQuestionClassifier | None = None
     if config.providers.llm != "mock":
-        llm_classifier = OpenAICompatQuestionClassifier(client)  # type: ignore[arg-type]
+        llm_classifier = OpenAICompatQuestionClassifier(
+            classifier_client or client,  # type: ignore[arg-type]
+            timeout=config.classifier.timeout,
+        )
 
     def _parser_factory(request_id: str, session_id: str) -> StreamParser:
         """按请求新建解析器，每个请求用各自的解析器。"""
@@ -2191,6 +2130,83 @@ async def close_retrieval(retrieval: RetrievalChain | None) -> None:
         )
 
 
+async def keep_dify_warm(
+    retrieval: "RetrievalChain | None",
+    state: "MainState | None",
+    *,
+    interval: float = DIFY_KEEPALIVE_SECONDS,
+) -> None:
+    """定时发轻量检索，保持 Dify 连接与检索模型处于热状态。
+
+    只发一次 top_k=1 的检索，不取来源、不刷新右栏；只刷新 DIFY 状态，
+    不改检索来源。状态没变化时不重复发布，避免日志噪声。
+    失败记 ``dify.keepalive.failed`` 并把 DIFY 标成 degraded，
+    任务在主进程收尾时取消，见《6-Dify检索与项目知识》故障降级一节。
+
+    :param retrieval: 检索链路。
+    :param state: 主进程状态，给了才刷新 DIFY 字段。
+    :param interval: 两次保活之间的间隔（秒）。
+    """
+    if (
+        retrieval is None
+        or retrieval.provider is None
+        or retrieval.provider_name != "dify"
+    ):
+        return
+    warmer = _dify_warmer(retrieval.provider)
+    if warmer is None:
+        return
+    last_status = state.dify_state if state is not None else None
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await warmer()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status = DIFY_STATE_DEGRADED
+            log_event(
+                "dify.keepalive.failed",
+                f"Dify 保活失败：{exc}",
+                level="WARNING",
+                error=str(exc),
+            )
+        else:
+            status = DIFY_STATE_READY
+        if status == last_status:
+            continue
+        last_status = status
+        if state is not None:
+            await state.publish_dify(status)
+
+
+def _dify_warmer(provider: Any) -> Callable[[], Awaitable[None]] | None:
+    """找一个发轻量检索的入口，取不到时返回 None。
+
+    优先用检索后端自带的 ``warm``；没有时就按它的请求构造发一次
+    ``top_k=1`` 的检索，只发请求不取来源。两者都没有时返回 None，
+    调用方据此不启动保活。
+
+    :param provider: 检索后端。
+    :returns: 零参数协程函数，或 None。
+    """
+    warmer = getattr(provider, "warm", None)
+    if callable(warmer):
+        return warmer
+    build = getattr(provider, "_build_payload", None)
+    post = getattr(provider, "_post", None)
+    model_key = getattr(provider, "_model_key", "")
+    if not (callable(build) and callable(post)) or not model_key:
+        return None
+
+    async def _probe() -> None:
+        payload = build("warmup")
+        payload[model_key]["top_k"] = 1
+        await post(payload)
+
+    return _probe
+
+
 # ----------------------------------------------------------------------
 # 语音装配
 # ----------------------------------------------------------------------
@@ -2203,6 +2219,7 @@ class VoiceChain:
     :param engine: ASR 引擎。
     :param source: 音频来源配置，取值见 ``audio.source``。
     :param asr_provider: 配置里 ``providers.asr`` 的取值，mock 或 funasr。
+    :param refiner: SenseVoice 精修模型，没装时是 None。
     :param submit_tasks: 语音文本自动提交的任务，收尾与测试用它认领任务。
     """
 
@@ -2211,7 +2228,107 @@ class VoiceChain:
     engine: AsrEngine
     source: str
     asr_provider: str = "funasr"
+    refiner: SenseVoiceEngine | None = None
     submit_tasks: list[asyncio.Task[None]] = field(default_factory=list)
+
+
+@dataclass
+class ProjectChain:
+    """M4 双流核心、M5 状态与问题提交的装配结果。"""
+
+    core: DualStreamProjectController
+    ui: ProjectModeController
+    adapter: ProjectCoreAdapter
+    dialogue_log: DialogueLog
+    manager: Any
+    app: Any
+    context: str = ""
+    question_image: str = ""
+
+    def refresh_context(self) -> None:
+        """从日志刷新上下文缓存，不修改日志。"""
+        self.context = self.dialogue_log.recent_text()
+
+    def attach_question_image(self, data_url: str) -> None:
+        """把一张截图挂到待发送项上，等 F11 提交时一起带上。
+
+        :param data_url: 图片的 data URL。
+        """
+        self.question_image = data_url
+
+    def take_question_image(self) -> str:
+        """取出挂在本道题上的截图并清空，没有图返回空串。"""
+        image = self.question_image
+        self.question_image = ""
+        return image
+
+    async def submit_question(self, question: str) -> None:
+        """用捕获问题与最近对话上下文提交，挂着的截图随文字一起提交。"""
+        image = self.take_question_image()
+        text = question.strip()
+        if not text and not image:
+            return
+        self.refresh_context()
+        if text:
+            _show_question(self.app, text)
+        else:
+            _show_screenshot_question(self.app)
+        await self.manager.submit_text(
+            text,
+            image_data_url=image or None,
+            dialogue_context=self.context,
+        )
+
+    async def send_last_question(self) -> dict[str, Any]:
+        """F11：把对话日志里最后一句正文标记成问题并立即提交。
+
+        不限定角色，面试官或我自己的话都算。还在采集时先停采集并冲刷，
+        再取最后一句，冲刷出的尾部句子才落得进日志。最后一句已经带问题
+        记号就不再补一行；只有图没有文字时按纯截图提交。提交成功后清掉
+        提示位。
+
+        :returns: 动作结果，``result`` 取 ``ok`` 或 ``unavailable``。
+        """
+        if self.core.is_running():
+            await self.core.stop()
+        text = self.dialogue_log.latest_text()
+        role = self.dialogue_log.latest_role()
+        if not text:
+            if not self.question_image:
+                return {"result": "unavailable", "text": "", "source": "log"}
+            await self.submit_question("")
+            self.ui.clear_pending_image()
+            await self._publish_hint("")
+            return {"result": "ok", "text": "", "source": "log"}
+        if not self.dialogue_log.latest_is_question():
+            self.dialogue_log.mark_question(text, role=role or ROLE_INTERVIEWER)
+        await self.submit_question(text)
+        self.ui.clear_pending_image()
+        await self._publish_hint("")
+        return {"result": "ok", "text": text, "source": "log"}
+
+    async def _publish_hint(self, hint: str) -> None:
+        """写状态栏提示位，界面没有入口时只记日志。"""
+        publisher = getattr(self.app, "publish_hint", None)
+        if publisher is None:
+            log_event(
+                "main.project.hint_missing",
+                "界面还没有提示位入口，提示只记日志",
+                level="DEBUG",
+                hint=hint,
+            )
+            return
+        try:
+            result = publisher(hint)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:
+            log_event(
+                "main.project.hint_failed",
+                f"写提示位失败：{exc}",
+                level="WARNING",
+                error=str(exc),
+            )
 
 
 class _MockAsrEngine:
@@ -2506,82 +2623,103 @@ def assemble_voice(
         engine=engine,
         source=config.audio.source,
         asr_provider=asr_provider,
+        refiner=refiner,
         submit_tasks=submit_tasks,
     )
 
 
-def assemble_project_mode(
+def assemble_project(
     config: AppConfig,
     app: Any,
     manager: QuestionManager,
     *,
     state: MainState | None = None,
+    bus: EventBus | None = None,
     refiner: SenseVoiceEngine | None = None,
-) -> tuple[DialogueLog, ProjectModeController]:
-    """装配项目模式：对话日志、双流转写控制器与问题提交回调。
+    core: DualStreamProjectController | None = None,
+    dialogue_log: DialogueLog | None = None,
+) -> ProjectChain:
+    """装配 M4 双流核心、M5 状态与问题提交（F9 进模式、F10 启停采集、F11 发最后一句）。
 
-    三样东西：
-
-    - :class:`DialogueLog`：双流句子按句落库，``logs/dialogues`` 下
-      每个会话一个 md 文件；
-    - :class:`~app.audio.project_mode.ProjectModeController`：两路各自一个
-      独立的 FunASR 引擎实例（流式模型内部有 cache 状态，两路混喂同一实例
-      会串流），采集走平台 WASAPI 后端；部分结果与定稿句经事件总线发给
-      界面的双路临时区；
-    - 对话日志全文挂给界面的上下文视图（``attach_text_provider``），
-      F10 打开时现取一次。
-
-    项目模式的问题提交回调：窗口内截取的问题文本显示到右栏顶部，
-    并把对话日志 ``recent_text()`` 作为 ``dialogue_context`` 传给问题
-    管理器，user 消息按「对话日志 → 本轮问题 → 检索内容」的顺序拼装，
-    见《5-语音输入与流式ASR》项目模式一节。
+    两路各自一个独立的 FunASR 引擎实例（流式模型内部有 cache 状态，两路混喂同一
+    实例会串流），采集走平台音频后端；部分结果与定稿句经事件总线发给界面的
+    双路临时区。进入项目模式只预加载这两路引擎，不开采集流。
 
     :param config: 应用配置。
     :param app: Textual 应用实例，数据源与显示切换都走它。
     :param manager: 问题管理器，项目模式的问题提交到它。
     :param state: 主进程状态，None 时只装配不挂到状态上。
-    :param refiner: 最终文本重识别器，None 时不重识别，落库文本就是
-        流式结果；给了的话每句落库前用整段句音频重识别加热词纠正，
-        见《5-语音输入与流式ASR》「重识别与热词纠正」一节。
-        与语音链路共用同一个实例。
-    :returns: ``(对话日志, 双流转写控制器)``。
+    :param bus: 事件总线，None 时用界面上的总线或现造一个。
+    :param refiner: 最终文本重识别器，None 时不重识别；与语音链路共用同一个实例。
+    :param core: 双流核心，None 时按配置现造。
+    :param dialogue_log: 对话日志，None 时按默认目录现开。
+    :returns: 装配好的项目链路。
     """
-    dialogue_log = DialogueLog()
-    controller = ProjectModeController(
-        config=config,
-        dialogue_log=dialogue_log,
-        event_bus=getattr(app, "bus", None),
-        refiner=refiner,
-    )
-    text_provider = getattr(app, "attach_text_provider", None)
-    if text_provider is not None:
-        try:
-            text_provider(lambda: dialogue_log.full_text)
-        except Exception as exc:
-            # 界面还没挂载时上下文视图取不到：数据源已记在界面上，
-            # 挂载后的刷新走它自己的路径，装配不因此失败
-            log_event(
-                "main.project_mode.text_provider_failed",
-                f"上下文数据源挂到界面失败：{exc}",
-                level="WARNING",
-                error=str(exc),
-            )
-
-    async def _submit_project_question(text: str) -> None:
-        """项目模式的问题提交：题面显示到右栏，带日志上下文交给问题管理器。
-
-        提交语义等同用户手动输入了这个问题；对话日志取提交那一刻的
-        最近 ``rag.max_context_chars`` 个字符，见《5-语音输入与流式ASR》
-        项目模式一节。
-        """
-        _show_question(app, text)
-        await manager.submit_text(
-            text, None, dialogue_context=dialogue_log.recent_text()
+    active_bus = bus if bus is not None else getattr(app, "bus", None) or EventBus()
+    ui = ProjectModeController(active_bus)
+    active_log = dialogue_log if dialogue_log is not None else DialogueLog()
+    if core is None:
+        core = DualStreamProjectController(
+            config=config,
+            dialogue_log=active_log,
+            engine_factory=lambda _role: select_asr_engine(config),
+            event_bus=active_bus,
+            refiner=refiner,
         )
+    chain = ProjectChain(
+        core=core,
+        ui=ui,
+        adapter=ProjectCoreAdapter(),
+        dialogue_log=active_log,
+        manager=manager,
+        app=app,
+    )
 
+    def _role(event: Any) -> str:
+        return "question" if event.role == ROLE_INTERVIEWER else "answer"
+
+    def _partial(event: DialoguePartial) -> None:
+        ui.show_partial(_role(event), event.text)
+
+    async def _sentence(event: DialogueSentence) -> None:
+        ui.commit_transcript(_role(event), event.text)
+        chain.refresh_context()
+        await ui.refresh_context()
+
+    async def _capture_question() -> dict[str, Any]:
+        # 与 F10 同一条路径：只启停采集，取句与提交由 F11 负责
+        if state is None:
+            return {"result": "unavailable"}
+        return await state.capture_project_question_fallback()
+
+    async def _clear_context() -> dict[str, Any]:
+        # 一次性清空：封存日志会话（内存行随之清空）与项目上下文缓存。
+        session_id = active_log.clear()
+        chain.context = ""
+        return {"result": "ok", "session_id": session_id}
+
+    chain.adapter = ProjectCoreAdapter(
+        capture_question=_capture_question,
+        context_text=lambda: chain.context,
+        clear_context=_clear_context,
+    )
+    ui.set_adapter(chain.adapter)
+    active_bus.subscribe("dialogue.partial", _partial)
+    active_bus.subscribe("dialogue.sentence", _sentence)
+    attach = getattr(app, "attach_project_controller", None)
+    if attach is not None:
+        attach(ui)
+    attach_actions = getattr(app, "attach_project_actions", None)
+    if attach_actions is not None and state is not None:
+        attach_actions(
+            lambda: state.project_action(ACTION_PROJECT_MODE_TOGGLE),
+            lambda: state.project_action(ACTION_PROJECT_MIC_TOGGLE),
+            lambda: state.project_action(ACTION_PROJECT_SEND_QUESTION),
+            state.capture_screenshot,
+        )
     if state is not None:
-        state.attach_project_mode(controller, dialogue_log, _submit_project_question)
-    return dialogue_log, controller
+        state.set_project_chain(chain)
+    return chain
 
 
 def _show_question(app: Any, text: str) -> None:
@@ -2613,9 +2751,36 @@ def _show_question(app: Any, text: str) -> None:
         )
 
 
+def _show_screenshot_question(app: Any) -> None:
+    """只有截图、没有题面时把截图题面显示到右栏顶部。
+
+    项目模式里没有最后一句可发、只挂着图时，按纯截图提交，
+    题面走界面这侧的截图入口，见《4-截图输入与多模态》截图流程一节。
+    界面没有这个方法时只记日志，不抛异常，也不让提交失败。
+
+    :param app: Textual 应用实例。
+    """
+    handler = getattr(app, "show_screenshot_question", None)
+    if handler is None:
+        log_event(
+            "project.screenshot_question_missing",
+            "界面还没有截图题面入口，纯截图题面只记日志",
+            level="DEBUG",
+        )
+        return
+    try:
+        handler()
+    except Exception as exc:
+        log_event(
+            "project.screenshot_question_failed",
+            f"截图题面送不到界面：{exc}",
+            level="WARNING",
+            error=str(exc),
+        )
+
+
 async def _submit_voice(router: InputRouter, text: str) -> None:
     """把语音最终文本交给输入路由器。
-
     语音停止后文本交给路由器，不需要用户再按回车（F8 自动提交语义不变），
     见《5-语音输入与流式ASR》F8 交互一节。截图还在采集时两段材料合成
     一次提交；没有截图在路上时这段语音文字立即提交，
@@ -2907,11 +3072,13 @@ async def run_main(config: AppConfig) -> int:
 
     # 监听起来了再写 PID 文件：启动失败时不碰活进程留下的 PID 文件
     write_pid(PID_PATH)
-    app = InterviewMateApp(config=config, bus=EventBus())
+    bus = EventBus()
+    app = InterviewMateApp(config=config, bus=bus)
     state.attach_app(app)
 
     # 第 7 步：初始化模型客户端并探测模型能力，失败只告警不退出
     client = select_client(config)
+    classifier_client = select_classifier_client(config)
     state.set_model_client(client)
     capability = await probe_model_capability(client, config)
     if capability.ok:
@@ -2933,6 +3100,9 @@ async def run_main(config: AppConfig) -> int:
     # 全局热键监听，界面起来之后装配，收尾时最先关掉
     hotkey_listener: HotkeyListener | None = None
 
+    # Dify 定时保活任务，界面起来后启动，收尾时取消
+    keepalive_task: asyncio.Task[None] | None = None
+
     # 第 9 步：按配置预加载 ASR。加载在后台跑，不阻塞界面起来，
     # 失败只记日志、ASR 状态标成 error，程序照常往下走，
     # 见《2-骨架与配置》命令行入口一节第 9 步。
@@ -2951,7 +3121,7 @@ async def run_main(config: AppConfig) -> int:
         事件分发器要界面上的导航面板与内容面板，面板要等界面挂载后才拿得到，
         提示位回调也要界面上的状态栏，所以这一步放在界面起来之后做。
         """
-        nonlocal retrieval, hotkey_listener
+        nonlocal retrieval, hotkey_listener, keepalive_task
         retrieval = assemble_retrieval(config, app, state=state)
         state.set_retrieval_chain(retrieval)
         manager = assemble_manager(
@@ -2961,6 +3131,7 @@ async def run_main(config: AppConfig) -> int:
             retrieve=retrieval.retrieve,
             on_sources=retrieval.on_sources,
             state=state,
+            classifier_client=classifier_client,
         )
         # 三种输入汇到同一个路由器：手工输入、语音、截图都走它，
         # 见《8-集成与验收》三种输入的汇合一节
@@ -2984,12 +3155,29 @@ async def run_main(config: AppConfig) -> int:
         state.set_screenshot_manager(screenshot_manager)
         # 手工输入回车也走路由器
         app.attach_input_router(router)
-        # 项目模式：对话日志、双流转写控制器与问题提交回调，
+        # 项目模式：F9 进模式只预加载两路引擎，F10 启停采集，F11 发最后一句，
         # 见《5-语音输入与流式ASR》项目模式一节
-        assemble_project_mode(config, app, manager, state=state, refiner=refiner)
+        assemble_project(
+            config, app, manager, state=state, bus=bus, refiner=refiner
+        )
         # 全局热键最后接上：路由与截图管理器都就绪了，按下时链路已经能跑，
         # 见《5-语音输入与流式ASR》F8 交互一节
         hotkey_listener = assemble_global_hotkeys(config, state, app)
+
+        async def _auto_warmup() -> None:
+            """界面挂好、语音链路就绪后自动完整预热；不阻塞界面显示。"""
+            try:
+                await state.warmup_payload()
+            except Exception as exc:
+                log_event(
+                    "main.warmup.auto_failed",
+                    f"启动自动预热失败：{exc}",
+                    level="WARNING",
+                    error=str(exc),
+                )
+
+        asyncio.create_task(_auto_warmup())
+        keepalive_task = asyncio.create_task(keep_dify_warm(retrieval, state))
         # 界面挂好了，把当前状态发一次：ASR 预加载可能在界面起来之前就结束，
         # 那次状态事件没有订阅者，状态栏要在这里补上
         await state.publish_status()
@@ -3019,11 +3207,15 @@ async def run_main(config: AppConfig) -> int:
         if hotkey_listener is not None:
             hotkey_listener.stop()
         # 停采集并冲刷 ASR 流：AudioManager.stop() 会先停采集再结束识别流，
-        # HTTP 客户端才能随后关掉
+        # HTTP 客户端才能随后关掉；项目模式的两路采集由它一并收掉
         await state.stop_voice()
-        # 项目模式还在跑时先停掉：截取窗口补关、两路采集与引擎收尾，
-        # 见《5-语音输入与流式ASR》项目模式一节
-        await state.stop_project_mode()
+        # 分类客户端与主回答客户端分开时各自关一次
+        if classifier_client is not client:
+            await close_client(classifier_client)
+        # Dify 保活任务先取消，不再往已经关掉的连接上发请求
+        if keepalive_task is not None:
+            keepalive_task.cancel()
+            await asyncio.gather(keepalive_task, return_exceptions=True)
         # ASR 还在加载时收尾：取消模型加载任务，不留悬挂的任务
         if not asr_preload_task.done():
             asr_preload_task.cancel()

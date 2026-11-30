@@ -1,8 +1,9 @@
 """Textual 应用。
 
 界面四段结构见《3-文本输入与流式回答》终端界面一节，快捷键见同节快捷键表：
-F7 截图并立即提交、回车提交手动文本、Shift+回车换行、
-Ctrl+N 创建新问题、F10 重新分析、Esc 取消、F3 查看检索来源、Q 退出。
+F7 截图并提交、F9 切换项目模式、F10 项目模式开始/结束采集（普通模式重新分析）、
+F11 项目模式发送上一句、回车提交手动文本、Shift+回车换行、
+Ctrl+N 创建新问题、Esc 取消、F3 查看检索来源、Q 退出。
 F8 按住说话由 AHK 全局热键（``scripts/windows/hotkeys.ahk``）承担：
 按下开始录音、松开停止并提交最终文本，经 socket 的 ``voice-start`` /
 ``voice-stop`` 送到主进程，不在界面绑定。
@@ -17,11 +18,10 @@ F8 按住说话由 AHK 全局热键（``scripts/windows/hotkeys.ahk``）承担�
 见《6-Dify检索与项目知识》检索来源展示一节；临时识别文字显示在状态栏下方的一行，
 见《5-语音输入与流式ASR》状态显示一节。
 
-项目模式这一波 UI 只做显示与切换：双路临时转写订阅事件总线的
-``dialogue.partial`` / ``dialogue.sentence``（引擎层发布，这里只渲染），
-F10 上下文视图用注入的 ``text_provider`` 现取对话日志全文，
-状态栏与快捷键提示栏随模式切换。模式的开与关由集成层调
-:meth:`set_project_mode`，引擎对象与数据源由集成层注入，界面不 import 引擎模块。
+项目模式复用同一套主界面：底部输入框换成按钮条，内容区在查看上下文时切成
+上下文视图，两者都由项目模式快照驱动，见
+:class:`~app.ui.panels.project_mode.ProjectActionBar` 与
+:class:`~app.ui.panels.project_mode.ProjectContextView`。
 """
 
 from __future__ import annotations
@@ -35,14 +35,14 @@ from typing import Any, Awaitable, Callable
 from textual import on
 from textual.app import App, ComposeResult
 from textual.css.query import NoMatches
+from textual.widgets import Button
 
 from app.config import AppConfig, current_config, load_config
 from app.core.event_bus import EventBus
+from app.core.project_events import PROJECT_CHANGED_EVENT, ProjectChanged, ProjectSnapshot
+from app.inputs.project_controller import ProjectModeController
 from app.ui.layout import MainLayout
 from app.ui.panels.answer_panel import AnswerPanel
-from app.ui.panels.context_view import ContextView
-from app.ui.panels.dialogue_temp import DialogueTempPanel
-from app.ui.panels.hotkey_bar import HotkeyBar
 from app.ui.panels.input_panel import QuestionInputPanel
 from app.ui.panels.navigation_panel import NavigationPanel
 from app.ui.panels.question_header import QuestionHeader
@@ -57,10 +57,6 @@ __all__ = ["InterviewMateApp"]
 # 状态栏订阅的事件类型名，与 StatusUpdate.type 一致
 STATUS_EVENT_TYPE = "status.update"
 
-# 项目模式的双路转写事件类型名，引擎层发布，这里只订阅渲染
-DIALOGUE_PARTIAL_EVENT = "dialogue.partial"
-DIALOGUE_SENTENCE_EVENT = "dialogue.sentence"
-
 # 生成过程中状态栏提示位显示的短提示
 GENERATING_HINT = "生成中"
 
@@ -69,9 +65,6 @@ STREAM_ERROR_CODE = "E_MODEL_STREAM"
 
 # 截图提问在右栏顶部显示的题面，没有语音文字时用它
 SCREENSHOT_QUESTION_TEXT = "截图提问"
-
-# 上下文视图打开但数据源还没注入时显示的提示
-CONTEXT_NO_PROVIDER_HINT = "上下文数据源未接入"
 
 
 class InterviewMateApp(App):
@@ -91,7 +84,7 @@ class InterviewMateApp(App):
         config: AppConfig | None = None,
         bus: EventBus | None = None,
         manager: Any | None = None,
-
+        project_controller: ProjectModeController | None = None,
     ) -> None:
         super().__init__()
         # 显式注入的配置只给本次构造用，不写进程级配置；
@@ -103,6 +96,14 @@ class InterviewMateApp(App):
             if self._config is None:
                 self._config = load_config()
         self._bus = bus if bus is not None else EventBus()
+        self._project = project_controller or ProjectModeController(self._bus)
+        self._project.set_event_bus(self._bus)
+        # 项目模式的三条回调由装配层挂进来，界面不 import 项目核心
+        self._project_mode_action: Callable[[], Any] | None = None
+        self._project_mic_action: Callable[[], Any] | None = None
+        self._project_send_action: Callable[[], Any] | None = None
+        # 项目模式的截图走主进程统一入口：挂到待发送项，由 F11 提交
+        self._project_screenshot_action: Callable[[], Any] | None = None
         # 问题管理器由装配层挂进来，类型不写死，界面只用四个方法
         self._manager: Any | None = manager
         # 截图管理器由装配层挂进来，类型不写死，界面只用 capture_and_submit
@@ -135,10 +136,6 @@ class InterviewMateApp(App):
         self._global_hotkeys_active: bool = False
         # 当前这段语音已经识别出来的累计文本，语音流结束时清零
         self._voice_text: str = ""
-        # 项目模式开关，由集成层调 set_project_mode 切换，界面自己不绑键
-        self._project_mode: bool = False
-        # 上下文视图的日志全文数据源，由集成层注入，界面不 import 引擎模块
-        self._text_provider: Callable[[], str] | None = None
 
     # ------------------------------------------------------------------
     # 快捷键
@@ -152,11 +149,14 @@ class InterviewMateApp(App):
         hotkeys = self._config.hotkeys
         # F8 按住说话由 AHK 全局热键经 socket 处理，不在界面绑定，
         # 见《5-语音输入与流式ASR》F8 交互一节。
+        # F9/F10/F11 的键名取自配置的 hotkeys 段，全局热键接管后动作自动短路。
         mapping = (
             (hotkeys.screenshot, "screenshot"),
+            (hotkeys.project_mode, "project_mode_toggle"),
+            (hotkeys.project_mic, "project_mic_toggle"),
+            (hotkeys.project_send, "project_send"),
             (hotkeys.new_question, "new_question"),
             (hotkeys.cancel, "cancel"),
-            (hotkeys.reanalyze, "reanalyze"),
             (hotkeys.show_rag_sources, "show_rag_sources"),
             (hotkeys.quit, "quit"),
         )
@@ -172,24 +172,24 @@ class InterviewMateApp(App):
         """当前生效的快捷键，键名到 action 名。"""
         return dict(self._hotkey_bindings)
 
-    def mark_global_hotkeys_active(self) -> None:
-        """标记全局热键监听已接管截图键。
+    def mark_global_hotkeys_active(self, *, active: bool = True) -> None:
+        """标记全局热键监听是否已接管功能键。
 
         全局热键由 AutoHotkey v2 脚本（``scripts/windows/hotkeys.ahk``）捕获，
         终端失焦时也能触发；脚本调 ``python -m app.cli hotkey ...`` 通知主进程。
-        生效后同一次截图键（F7）会被 Textual 绑定与全局链路各处理一次，
-        所以界面这边要短路截图动作。F8 按住说话不在界面绑定，
+        生效后同一次按键会被 Textual 绑定与全局链路各处理一次，
+        所以界面这边要短路功能键的动作。F8 按住说话不在界面绑定，
         见《5-语音输入与流式ASR》F8 交互一节。
         """
-        self._global_hotkeys_active = True
+        self._global_hotkeys_active = active
         log_event(
             "ui.hotkey.global_active",
-            "全局热键监听已接管截图键，界面不再处理截图键",
+            "全局热键监听已接管功能键，界面不再处理这些键",
         )
 
     @property
     def global_hotkeys_active(self) -> bool:
-        """全局热键监听是否已接管截图键（F8 不在界面绑定）。"""
+        """全局热键监听是否已接管功能键（F8 不在界面绑定）。"""
         return self._global_hotkeys_active
 
     # ------------------------------------------------------------------
@@ -209,6 +209,40 @@ class InterviewMateApp(App):
     def manager(self) -> Any | None:
         """应用使用的问题管理器，没有挂上时是 None。"""
         return self._manager
+
+    @property
+    def project(self) -> ProjectModeController:
+        """项目模式控制器。"""
+        return self._project
+
+    def attach_project_controller(self, controller: ProjectModeController) -> None:
+        """接入主进程使用的同一个项目模式控制器。"""
+        self._project = controller
+        self._project.set_event_bus(self._bus)
+        self._apply_project_snapshot(controller.snapshot())
+
+    def attach_project_actions(
+        self,
+        toggle_mode: Callable[[], Any],
+        mic_toggle: Callable[[], Any],
+        send_question: Callable[[], Any],
+        screenshot: Callable[[], Any] | None = None,
+    ) -> None:
+        """接入主进程的项目模式动作。
+
+        :param toggle_mode: F9 进出项目模式。
+        :param mic_toggle: F10 项目模式开始/结束采集。
+        :param send_question: F11 项目模式把上一句面试官的话发送出去。
+        :param screenshot: 项目模式的 F7，走主进程统一入口；挂到待发送项，等 F11 一起提交。
+        """
+        self._project_mode_action = toggle_mode
+        self._project_mic_action = mic_toggle
+        self._project_send_action = send_question
+        self._project_screenshot_action = screenshot
+
+    def acknowledge_action(self, action: str) -> None:
+        """记录动作已接受，实际操作在后台执行，不覆盖状态提示。"""
+        log_event("ui.action.accepted", "动作已接受", action=action, level="DEBUG")
 
     @property
     def navigation_panel(self) -> NavigationPanel:
@@ -233,19 +267,24 @@ class InterviewMateApp(App):
         yield MainLayout(self._config)
 
     async def on_mount(self) -> None:
-        """订阅状态栏更新与双路转写事件，挂上检索来源浮层，并把焦点给底部输入框。"""
+        """订阅状态栏与项目模式事件，挂上检索来源浮层，并把焦点给底部输入框。"""
         self._bus.subscribe(STATUS_EVENT_TYPE, self._handle_status_update)
-        self._bus.subscribe(DIALOGUE_PARTIAL_EVENT, self._handle_dialogue_partial)
-        self._bus.subscribe(DIALOGUE_SENTENCE_EVENT, self._handle_dialogue_sentence)
+        self._bus.subscribe(PROJECT_CHANGED_EVENT, self._handle_project_changed)
         panel = RagSourcesPanel(id="rag-sources")
         # 浮层默认隐藏，按 F3 才打开
         panel.display = False
         await self.mount(panel)
+        self._apply_project_snapshot(self._project.snapshot())
+        self._focus_input()
+
+    def _focus_input(self) -> None:
+        """把焦点给底部输入框，输入框隐藏或还没挂上时什么也不做。"""
         try:
-            self.query_one(QuestionInputPanel).focus()
+            panel = self.query_one(QuestionInputPanel)
         except NoMatches:
-            # 输入框还没挂上，等下一次挂载
-            pass
+            return
+        if panel.display:
+            panel.focus()
 
     def attach_manager(self, manager: Any) -> None:
         """装配层建好问题管理器后挂进来。
@@ -282,207 +321,6 @@ class InterviewMateApp(App):
     def screenshot_manager(self) -> Any | None:
         """应用使用的截图管理器，没有挂上时是 None。"""
         return self._screenshot_manager
-
-    # ------------------------------------------------------------------
-    # 项目模式
-    # ------------------------------------------------------------------
-    @property
-    def project_mode(self) -> bool:
-        """当前是否处于项目模式。"""
-        return self._project_mode
-
-    def attach_text_provider(self, text_provider: Callable[[], str]) -> None:
-        """装配层建好对话日志数据源后注入进来。
-
-        上下文视图打开与清空刷新时各调一次 ``text_provider()`` 现取全文，
-        界面不缓存旧日志，也不 import 对话引擎的实现模块。
-
-        :param text_provider: 返回当前对话日志全文的可调用对象。
-        """
-        self._text_provider = text_provider
-        log_event("ui.text_provider_attached", "上下文数据源已挂到界面上")
-        # 上下文视图开着的话，换数据源后立刻刷新一遍
-        view = self._context_view()
-        if view is not None and view.display:
-            self._refresh_context_view()
-
-    def set_project_mode(self, enabled: bool, session_id: str | None = None) -> None:
-        """切换项目模式，模式相关的显示跟着变。
-
-        状态栏的 MODE/SESSION、快捷键提示栏的键位、状态栏下方的双路临时转写区
-        一起切过去。进入项目模式时把普通模式的单路语音行清掉，两者互斥；
-        退出项目模式时双路转写的数据清掉，下次进入不带残留。
-        模式的开与关、项目模式键位的实际行为都归集成层管，界面只管显示。
-
-        :param enabled: 是否进入项目模式。
-        :param session_id: 当前会话 ID，只在项目模式下显示。
-        """
-        self._project_mode = bool(enabled)
-        mode = "project" if enabled else "normal"
-        status_bar = self._status_bar()
-        if status_bar is not None:
-            status_bar.set_mode(mode)
-            status_bar.set_session(session_id if enabled else None)
-        try:
-            hotkey_bar = self.query_one(HotkeyBar)
-        except NoMatches:
-            hotkey_bar = None
-        if hotkey_bar is not None:
-            hotkey_bar.set_mode(mode)
-        dialogue_panel = self._dialogue_panel()
-        if dialogue_panel is not None:
-            dialogue_panel.set_active(enabled)
-            if not enabled:
-                dialogue_panel.clear()
-        if enabled:
-            # 单路语音行让位给双路转写，两个临时区不同时显示
-            self.clear_voice_text()
-        log_event(
-            "ui.project_mode",
-            f"项目模式{'开启' if enabled else '关闭'}",
-        )
-
-    def show_dialogue_partial(self, role: str, text: str) -> None:
-        """显示一路还在识别中的临时转写。
-
-        数据始终记录，是否显示由项目模式开关管着。
-
-        :param role: 说话角色，例如 ``我``、``面试官``。
-        :param text: 这一路的临时转写。
-        """
-        panel = self._dialogue_panel()
-        if panel is None:
-            return
-        panel.show_partial(role, text)
-
-    def show_dialogue_sentence(self, role: str, text: str) -> None:
-        """显示一路已经定稿的句子。
-
-        :param role: 说话角色，例如 ``我``、``面试官``。
-        :param text: 定稿句。
-        """
-        panel = self._dialogue_panel()
-        if panel is None:
-            return
-        panel.show_sentence(role, text)
-
-    def clear_dialogue(self) -> None:
-        """清掉双路临时转写，并让上下文视图跟着刷新。
-
-        F11 重开一轮时由集成层先清对话引擎的数据，再调这个方法刷新视图：
-        上下文视图开着的话重新取一次日志全文，拿到的就是清空后的内容。
-        """
-        panel = self._dialogue_panel()
-        if panel is not None:
-            panel.clear()
-        view = self._context_view()
-        if view is None:
-            return
-        view.clear()
-        if view.display:
-            self._refresh_context_view()
-
-    def action_toggle_context_view(self) -> None:
-        """F10：右栏临时切成上下文视图，再按一次切回回答视图。
-
-        键位绑定留给集成层：配置里 F10 已绑定重新分析（reanalyze），
-        现有绑定以现有为准，项目模式激活时由集成层把 F10 切到这个 action。
-        """
-        view = self._context_view()
-        if view is None:
-            return
-        if view.display:
-            self._close_context_view()
-        else:
-            self._open_context_view()
-
-    @property
-    def context_view_open(self) -> bool:
-        """上下文视图当前是否打开。"""
-        view = self._context_view()
-        return view is not None and view.display
-
-    def _open_context_view(self) -> None:
-        """打开上下文视图：右栏的问题与回答内容让位，日志全文顶上。"""
-        view = self._context_view()
-        if view is None:
-            return
-        self._refresh_context_view()
-        view.display = True
-        header = self._question_header()
-        if header is not None:
-            header.display = False
-        try:
-            self.query_one("#answer-scroll").display = False
-        except NoMatches:
-            pass
-        log_event("ui.context_view", "上下文视图已打开")
-
-    def _close_context_view(self) -> None:
-        """关掉上下文视图：回答视图回来，有题目的话题目也回来。"""
-        view = self._context_view()
-        if view is None:
-            return
-        view.display = False
-        header = self._question_header()
-        if header is not None:
-            header.display = bool(header.question)
-        try:
-            self.query_one("#answer-scroll").display = True
-        except NoMatches:
-            pass
-        log_event("ui.context_view", "上下文视图已关闭")
-
-    def _refresh_context_view(self) -> None:
-        """从注入的数据源现取一次日志全文显示到上下文视图。"""
-        view = self._context_view()
-        if view is None:
-            return
-        provider = self._text_provider
-        if provider is None:
-            view.show_text(CONTEXT_NO_PROVIDER_HINT)
-            return
-        try:
-            text = provider()
-        except Exception as exc:
-            log_event(
-                "ui.context_view_failed",
-                f"取对话日志全文失败：{exc}",
-                level="ERROR",
-            )
-            view.show_text(f"上下文读取失败：{exc}")
-            return
-        view.show_text(text)
-
-    def _handle_dialogue_partial(self, event: Any) -> None:
-        """双路转写临时事件的同步处理函数，把角色与文本写到临时区。
-
-        事件类由引擎层定义，这里只用 ``role`` / ``text`` 两个字段，
-        取不到按空值处理，不让界面崩。
-        """
-        role = str(getattr(event, "role", "") or "")
-        text = str(getattr(event, "text", "") or "")
-        self.show_dialogue_partial(role, text)
-
-    def _handle_dialogue_sentence(self, event: Any) -> None:
-        """双路转写定稿事件的同步处理函数。"""
-        role = str(getattr(event, "role", "") or "")
-        text = str(getattr(event, "text", "") or "")
-        self.show_dialogue_sentence(role, text)
-
-    def _dialogue_panel(self) -> DialogueTempPanel | None:
-        """取双路临时转写区，取不到时返回 None。"""
-        try:
-            return self.query_one(DialogueTempPanel)
-        except NoMatches:
-            return None
-
-    def _context_view(self) -> ContextView | None:
-        """取上下文视图，取不到时返回 None。"""
-        try:
-            return self.query_one(ContextView)
-        except NoMatches:
-            return None
 
     def show_question(self, text: str) -> None:
         """把当前问题显示到右栏顶部。
@@ -624,6 +462,35 @@ class InterviewMateApp(App):
             hint=event.hint,
         )
 
+    def _handle_project_changed(self, event: ProjectChanged) -> None:
+        """项目模式快照刷新到面板与状态栏下方的临时转写行。"""
+        self._apply_project_snapshot(event.snapshot)
+        if event.snapshot.project_mode:
+            partials = event.snapshot.partials
+            role = "answer" if partials.get("answer") else "question"
+            text = partials.get(role, "")
+            if text:
+                self.show_voice_text(text)
+            else:
+                self.clear_voice_text()
+        else:
+            self.clear_voice_text()
+
+    def _apply_project_snapshot(self, snapshot: ProjectSnapshot) -> None:
+        """按快照切换主界面的项目模式形态与上下文视图。
+
+        项目模式换掉底部输入框、换成按钮条；上下文视图只在用户点开时显示，
+        切换上下文视图不删除转写日志，也不动快照里的模式状态。
+        """
+        try:
+            layout = self.query_one(MainLayout)
+        except NoMatches:
+            # 主布局还没挂上，挂上时 on_mount 会再刷一次
+            return
+        layout.set_project_mode(snapshot.project_mode)
+        layout.set_context_view(snapshot.project_mode and snapshot.context_view)
+        layout.update_project_context(snapshot)
+
     async def publish_status(self, **fields: Any) -> None:
         """构造并发布一条状态更新事件。
 
@@ -648,6 +515,22 @@ class InterviewMateApp(App):
             return
         self._start_generation("route_text", event.text, target=router)
 
+    @on(Button.Pressed, "#project-clear-context")
+    async def _clear_project_context(self) -> None:
+        """按钮：清空双角色转写、临时转写与项目上下文。"""
+        await self._project.clear_all()
+
+    @on(Button.Pressed, "#project-context-toggle")
+    def _toggle_project_context(self) -> None:
+        """按钮：刷新并切换上下文视图。"""
+        self.action_context_view_toggle()
+
+    @on(Button.Pressed, "#project-context-back")
+    def _back_from_project_context(self) -> None:
+        """按钮：关掉上下文视图，回到原来的两栏内容区。"""
+        if self._project.context_view:
+            self._project.toggle_context_view()
+
     # ------------------------------------------------------------------
     # 快捷键动作
     # ------------------------------------------------------------------
@@ -658,6 +541,8 @@ class InterviewMateApp(App):
         截图后端最多阻塞 120 秒（Windows 侧截图失败时会等待到超时后返回错误提示），
         所以整个流程放后台跑，界面不被卡住。
         截图管理器没有挂上时只写日志，不报错。
+
+        项目模式下截图交给主进程统一入口：挂到待发送项，按 F11 时连同上一句一起提交。
         """
         if self._global_hotkeys_active:
             log_event(
@@ -666,11 +551,16 @@ class InterviewMateApp(App):
                 level="DEBUG",
             )
             return
+        self.acknowledge_action("screenshot")
+        if self._project.project_mode and self._project_screenshot_action is not None:
+            # 项目模式交给主进程：挂到待发送项，由 F11 提交
+            self._spawn(self._project_screenshot_action(), "screenshot")
+            return
         manager = self._screenshot_manager
         if manager is None:
             log_event(
                 "ui.hotkey",
-                "快捷键截图键：截图管理器没有挂上，忽略这次截图",
+                "快捷键 F7：截图管理器没有挂上，忽略这次截图",
                 level="WARNING",
             )
             return
@@ -705,8 +595,55 @@ class InterviewMateApp(App):
         self._call_manager("cancel")
 
     def action_reanalyze(self) -> None:
-        """F10：重新分析当前问题。"""
+        """F10（普通模式）：重新分析当前问题。"""
         self._start_generation("reanalyze")
+
+    def action_project_mode_toggle(self, *, check_global: bool = True) -> None:
+        """F9 快捷键或按钮：切换项目模式。
+
+        Textual 快捷键路径在全局监听接管时忽略；按钮路径始终调用主进程回调。
+        """
+        if check_global and self._global_hotkeys_active:
+            return
+        self.acknowledge_action("project-mode-toggle")
+        if self._project_mode_action is None:
+            return
+        self._spawn(self._project_mode_action(), "project-mode-toggle")
+
+    def action_project_mic_toggle(self) -> None:
+        """F10：项目模式开始/结束采集，普通模式重新分析当前问题。"""
+        if self._global_hotkeys_active:
+            return
+        self.acknowledge_action("project-mic-toggle")
+        if not self._project.project_mode:
+            self.action_reanalyze()
+            return
+        if self._project_mic_action is None:
+            return
+        self._spawn(self._project_mic_action(), "project-mic-toggle")
+
+    def action_project_send(self) -> None:
+        """F11：项目模式把上一句面试官的话标记成问题并立即发送。
+
+        普通模式没有这一步，动作直接忽略；实际取句子与提交在主进程那边。
+        """
+        if self._global_hotkeys_active:
+            return
+        self.acknowledge_action("project-send-question")
+        if not self._project.project_mode or self._project_send_action is None:
+            return
+        self._spawn(self._project_send_action(), "project-send-question")
+
+    def action_context_view_toggle(self) -> None:
+        """查看/关闭项目上下文视图，上下文视图的按钮走这里。
+
+        F10 已改成开始/结束采集，这个动作只由按钮触发；普通模式下什么也不做。
+        """
+        if not self._project.project_mode:
+            return
+        self.acknowledge_action("context-view-toggle")
+        self._spawn(self._project.refresh_context(), "context-refresh")
+        self._project.toggle_context_view()
 
     def action_show_rag_sources(self) -> None:
         """F3：打开或关闭检索来源面板。
@@ -774,11 +711,8 @@ class InterviewMateApp(App):
         if panel is None or not panel.display:
             return False
         panel.display = False
-        try:
-            # 焦点回到输入框，界面回到原来的两栏布局
-            self.query_one(QuestionInputPanel).focus()
-        except NoMatches:
-            pass
+        # 焦点回到输入框，界面回到原来的两栏布局；项目模式没有输入框时跳过
+        self._focus_input()
         return True
 
     def _resolve_manager_method(self, method_name: str) -> Any | None:

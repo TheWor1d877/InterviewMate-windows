@@ -96,7 +96,8 @@ async def test_layout_keeps_four_sections_with_the_voice_text_row() -> None:
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
         await pilot.pause()
         layout = app.query_one(MainLayout)
-        assert len(list(layout.children)) == 4
+        visible = [child for child in layout.children if child.display]
+        assert len(visible) == 4
         assert app.query_one("#voice-text") is not None
 
 

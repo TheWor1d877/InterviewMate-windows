@@ -74,6 +74,7 @@ class QuestionSession:
     image_data_url: str | None = None
     question_type: str = "unknown"
     rag_required: bool = False
+    project_scope: str = "none"
     request_id: str | None = None
     # 本次会话用到的检索来源，普通字典列表。
     # 每项字段是 document_name、score、content，

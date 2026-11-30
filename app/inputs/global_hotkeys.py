@@ -12,7 +12,8 @@ Textual 的按键绑定只在终端有焦点时生效。Windows 侧的全局热�
 
 - 提供者只在 :meth:`GlobalHotkeyProvider.available` 为真时启动；
 - ``emit`` 从后台线程调用，第二个参数 True 是按下、False 是松开；
-- 多台键盘同时上报同一个键时，靠 :class:`HotkeyListener` 的按住集合去重；
+- 多台键盘同时上报同一个键时，靠 :class:`HotkeyListener` 的按住集合与
+  短时间窗去重；
 - Windows 门面本轮用 :class:`NullHotkeyProvider`，``available()``
   恒为 False；真正的全局热键由 AHK 脚本负责，上层照常接线，不用判断平台。
 """
@@ -20,6 +21,7 @@ Textual 的按键绑定只在终端有焦点时生效。Windows 侧的全局热�
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
@@ -32,6 +34,12 @@ __all__ = [
     "NullHotkeyProvider",
     "HotkeyListener",
 ]
+
+# 同一个键两次真正触发 on_press 的最小间隔（秒）。
+# 一台键盘会被多个 event 节点上报，同一次物理按键的按下在节点间相差几毫秒；
+# 先到的那次按下、松开清掉按住之后，另一次按下落在这个窗口里就当重复丢掉。
+# 80ms 远小于人手连按的间隔，不会吞掉有意的连按。
+DUPLICATE_PRESS_WINDOW: float = 0.08
 
 
 @dataclass(frozen=True)
@@ -98,7 +106,13 @@ class HotkeyListener:
     键名在构造时做 ``strip().lower()`` 归一，提供者回传的键名同样处理。
     按键按提供者的 ``emit(key, pressed)`` 维护「当前按住集合」去重：
     第一次按下才调 ``on_press``，松开且确实按过才调 ``on_release``，
-    重复按下与没按过的松开直接丢弃——多台键盘同时上报同一个键时靠这个去重。
+    没按过的松开直接丢弃。
+
+    按住集合挡不住一台键盘被多个 event 节点上报时的交错顺序：
+    press(A) → release(A) → press(B) → release(B) 里两次按下都算「第一次」。
+    所以按下还要过一道短时间窗（:data:`DUPLICATE_PRESS_WINDOW`）：
+    同一个键距上次真正触发 ``on_press`` 不足这个窗口时按重复处理，
+    只记一条 DEBUG 日志，不再触发回调。
 
     ``emit`` 来自后台线程，回调统一经 ``loop.call_soon_threadsafe``
     投递到事件循环。循环已关闭或回调抛异常时只记日志，不向上抛。
@@ -125,6 +139,8 @@ class HotkeyListener:
         self._running = False
         # 当前按住的键，只在事件循环线程里读写
         self._pressed: set[str] = set()
+        # 每个键上次真正触发 on_press 的单调时刻，同样只在事件循环线程里读写
+        self._last_press: dict[str, float] = {}
 
     @property
     def running(self) -> bool:
@@ -151,10 +167,12 @@ class HotkeyListener:
                 self._loop = asyncio.get_running_loop()
             self._running = True
             self._pressed.clear()
+            self._last_press.clear()
             self._provider.start(self._on_emit)
         except Exception as exc:
             self._running = False
             self._pressed.clear()
+            self._last_press.clear()
             log_event(
                 "input.hotkey.start_failed",
                 "启动全局热键失败，退回终端内的按键绑定",
@@ -169,6 +187,7 @@ class HotkeyListener:
         was_running = self._running
         self._running = False
         self._pressed.clear()
+        self._last_press.clear()
         try:
             self._provider.stop()
         except Exception as exc:
@@ -209,14 +228,34 @@ class HotkeyListener:
         pressed: bool,
         handlers: HotkeyHandlers,
     ) -> None:
-        """在事件循环里做去重并调回调。"""
+        """在事件循环里做去重并调回调。
+
+        按下时先看按住集合：键已经在集合里就是重复上报，丢掉。
+        不在集合里再看时间窗：距上次真正触发 ``on_press`` 不足
+        :data:`DUPLICATE_PRESS_WINDOW` 也算重复，记一条 DEBUG 日志后丢掉，
+        不往按住集合里加键。两道去重都挡住一台键盘被多个 event 节点上报
+        同一次物理按键的情况。松开只处理按住集合里有的键。
+        """
         if not self._running:
             return
         if pressed:
             if name in self._pressed:
                 # 多台键盘同时上报同一个键，重复按下丢掉
                 return
+            now = time.monotonic()
+            last = self._last_press.get(name)
+            if last is not None and now - last < DUPLICATE_PRESS_WINDOW:
+                # 同一次物理按键的另一路节点晚到：前一路的松开已经清掉按住集合，
+                # 这里靠时间窗挡住第二次 on_press
+                log_event(
+                    "input.hotkey.duplicate_press",
+                    "同一按键在时间窗内重复按下，丢弃这次按下",
+                    level="DEBUG",
+                    key=name,
+                )
+                return
             self._pressed.add(name)
+            self._last_press[name] = now
             self._invoke(handlers.on_press, name, "press")
             return
         if name not in self._pressed:

@@ -44,6 +44,7 @@ class VoiceTextPanel(Static):
     def __init__(self, **kwargs: Any) -> None:
         # 属性要在 super().__init__ 之前赋值，Textual 允许子类这样做
         self._text: str = ""
+        self._role: str = VOICE_LABEL
         # 宿主状态栏原本的高度，有文字时多占一行，清空时还回去
         self._host_height: int | None = None
         super().__init__("", markup=False, **kwargs)
@@ -53,26 +54,32 @@ class VoiceTextPanel(Static):
     # ------------------------------------------------------------------
     # 对外接口
     # ------------------------------------------------------------------
-    def show_text(self, text: str) -> None:
+    def show_text(self, text: str, *, role: str = "voice") -> None:
         """显示一行临时识别文字。
 
         空串或纯空白按清空处理：整行隐藏，状态栏回到两行。
         文字超长时按控件宽度截断，不把布局撑开。
 
         :param text: 临时识别文字。
+        :param role: 这一行的角色：``question`` 显示「问题」，``answer`` 显示
+            「回答」，其余显示「语音」。项目模式的双路临时转写用它区分说话人。
         """
         stripped = text.strip()
         if not stripped:
             self.clear()
             return
         self._text = stripped
+        self._role = (
+            "问题" if role == "question" else "回答" if role == "answer" else VOICE_LABEL
+        )
         self.display = True
         self._grow_host()
         self.refresh(layout=True)
 
     def clear(self) -> None:
-        """清空临时识别文字，整行隐藏。"""
+        """清空临时识别文字，整行隐藏，标签复位成「语音」。"""
         self._text = ""
+        self._role = VOICE_LABEL
         self.display = False
         self._restore_host()
         self.refresh(layout=True)
@@ -88,7 +95,7 @@ class VoiceTextPanel(Static):
     def render(self) -> Text:
         """返回临时识别文字行，放不下时按控件宽度截断。"""
         text = Text()
-        text.append(f"{VOICE_LABEL} ", style="dim")
+        text.append(f"{self._role} ", style="dim")
         text.append(self._text)
         width = self.size.width or 0
         if width > 0:

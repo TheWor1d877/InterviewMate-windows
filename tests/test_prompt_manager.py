@@ -1,14 +1,15 @@
 """Prompt 组装的测试。
 
-覆盖《3-文本输入与流式回答》普通问题的 Prompt 一节的回答建议、
+覆盖《3-文本输入与流式回答》普通问题的 Prompt 一节的回答要求、
 输出格式与禁止栏目清单，以及 PromptManager 的题型入口。
 
 另外覆盖《4-截图输入与多模态》多模态请求一节与截图内容作为数据一节：
-带图请求复用普通题的 system，再加截图说明与路由规则，user 的 content 是数组，
-先文本块再图片块。路由规则要求第一行给出路由事件，截图含代码时按代码题回答。
+带图请求一律复用截图专用的 system（普通题的 system 加截图说明与路由规则），
+user 的 content 是数组，先文本块再图片块。路由规则要求第一行给出路由事件，
+截图含代码时按代码题回答，带图请求不再按题型切到代码题的多模态 Prompt。
 
 代码题部分覆盖《7-代码问题模式》提交格式识别一节与流式事件一节：
-coding 题型走代码题的 Prompt，提交格式按题面推断，
+文本请求的 coding 题型走代码题的 Prompt，提交格式按题面推断，
 其余题型仍走普通题。
 """
 
@@ -45,6 +46,20 @@ _FORBIDDEN_COLUMNS = (
     "延伸阅读",
     "独立总结",
     "无关提示",
+    "追问",
+    "反问",
+    "延伸问题",
+    "下一步建议",
+    "后续问题",
+)
+# 语音/错别字容错的开场句，普通题与项目题共用，截图题在普通题 system 上追加
+_VOICE_TOLERANCE_INTRO = "输入可能来自语音转写或键盘输入"
+# 不追问的硬性要求
+_NO_FOLLOW_UP_RULES = (
+    "只回答用户当前问的这一个问题",
+    "不要反问用户",
+    "不要邀请用户继续提问",
+    "追问式的收尾句",
 )
 # 流式事件的四类事件名，见《3-文本输入与流式回答》流式事件协议一节
 _EVENT_TYPES = ("framework", "item", "section_done", "done")
@@ -88,41 +103,32 @@ def test_prompt_lists_event_types() -> None:
         assert event_type in NORMAL_SYSTEM_PROMPT
 
 
-def test_prompt_has_no_hard_numeric_limits() -> None:
-    """旧的硬性数字上限不再出现在 system 里，内容规则以建议表达。"""
-    for phrase in (
-        "400 字",
-        "25 字",
-        "20 字",
-        "4 到 8",
-        "2 到 3 层",
-        "3 到 5 个",
-        "30 个汉字",
-    ):
-        assert phrase not in NORMAL_SYSTEM_PROMPT
-
-
-def test_prompt_states_answer_suggestions() -> None:
-    """回答建议写在 system 里：先结论、完整句子、篇幅随题、标题跟着题目走。"""
-    assert "建议" in NORMAL_SYSTEM_PROMPT
-    assert "先给结论" in NORMAL_SYSTEM_PROMPT
-    assert "主谓宾齐全" in NORMAL_SYSTEM_PROMPT
-    assert "以能口播为准" in NORMAL_SYSTEM_PROMPT
+def test_prompt_states_answer_rules() -> None:
+    """回答建议不作硬性要求，标题与篇幅跟随题目。"""
+    assert "不是硬性要求" in NORMAL_SYSTEM_PROMPT
+    assert "宁少勿多" in NORMAL_SYSTEM_PROMPT
     assert "标题" in NORMAL_SYSTEM_PROMPT
+    assert "关键点" in NORMAL_SYSTEM_PROMPT
 
 
-def test_prompt_leads_with_conclusion_and_prefers_less() -> None:
-    """第一条先给结论，宁可少讲不凑数。"""
+def test_prompt_has_no_fixed_structure_or_length_caps() -> None:
+    for prompt in (NORMAL_SYSTEM_PROMPT, SCREENSHOT_SYSTEM_PROMPT):
+        for cap in ("2 到 3 层", "5 到 8 个", "30 个汉字", "不超过 4 句"):
+            assert cap not in prompt
+
+
+def test_prompt_keeps_spoken_style_and_mixed_scope_guidance() -> None:
     for prompt in (NORMAL_SYSTEM_PROMPT, SCREENSHOT_SYSTEM_PROMPT):
         assert "先给结论" in prompt
-        assert "宁可少讲" in prompt
+        assert "主体先回答通用基础知识" in prompt
+        assert "最后再用一小节结合项目实践" in prompt
 
 
-def test_prompt_prefers_complete_sentences() -> None:
-    """建议用完整句子表达，不写电报体。"""
+def test_prompt_suggests_short_spoken_sentences() -> None:
     for prompt in (NORMAL_SYSTEM_PROMPT, SCREENSHOT_SYSTEM_PROMPT):
-        assert "主谓宾齐全" in prompt
-        assert "电报体" in prompt
+        assert "短句" in prompt
+        assert "不堆逗号" in prompt
+        assert "\\n" in prompt
 
 
 def test_prompt_tells_model_to_restore_spoken_question() -> None:
@@ -132,19 +138,81 @@ def test_prompt_tells_model_to_restore_spoken_question() -> None:
         assert "还原" in prompt
 
 
-def test_prompt_lets_length_follow_complexity() -> None:
-    """篇幅按题目复杂度决定，以能口播为准，简单题不硬凑。"""
+def _build_all_systems(app_config: AppConfig) -> tuple[str, str, str]:
+    """取普通、项目、截图三套 system；项目题与普通题共用同一套约束。"""
+    manager = PromptManager(app_config)
+    return (
+        manager.build_messages("解释索引失效", "conceptual")[0]["content"],
+        manager.build_messages("介绍我的项目", "project")[0]["content"],
+        manager.build_multimodal_messages("解释索引失效", _IMAGE_DATA_URL)[0]["content"],
+    )
+
+
+def test_every_prompt_starts_with_voice_tolerance_intro(
+    app_config: AppConfig,
+) -> None:
+    """普通、项目、截图三套 system 开头都带语音与错别字容错说明。"""
+    for system in _build_all_systems(app_config):
+        assert system.startswith(_VOICE_TOLERANCE_INTRO)
+        assert "不完整的句子" in system
+        assert "错别字" in system
+        assert "口误" in system
+        assert "不要复述或纠正用户原文" in system
+
+
+def test_voice_tolerance_intro_not_duplicated(app_config: AppConfig) -> None:
+    """开场句已合并原语音口误条目，同一段容错说明只出现一次。"""
+    for system in _build_all_systems(app_config):
+        assert system.count(_VOICE_TOLERANCE_INTRO) == 1
+        assert system.count("语音转写") == 1
+
+
+def test_every_prompt_forbids_follow_up(app_config: AppConfig) -> None:
+    """普通、项目、截图三套 system 都要求只答当前问题，不追问。"""
+    for system in _build_all_systems(app_config):
+        for rule in _NO_FOLLOW_UP_RULES:
+            assert rule in system
+        assert "下一步" in system
+        assert "延伸话题" in system
+        assert "还想了解什么" in system
+
+
+def test_forbidden_columns_include_follow_up_titles(app_config: AppConfig) -> None:
+    """禁止栏目清单含追问类标题，三套 system 的清单都生效。"""
+    for system in _build_all_systems(app_config):
+        forbidden_line = next(
+            line
+            for line in system.splitlines()
+            if line.startswith("禁止出现这些栏目：")
+        )
+        for column in ("追问", "反问", "延伸问题", "下一步建议", "后续问题"):
+            assert column in forbidden_line
+
+
+def test_prompt_uses_goal_oriented_suggestions() -> None:
+    """回答建议以自然表达为主，不恢复硬性篇幅限制。"""
     for prompt in (NORMAL_SYSTEM_PROMPT, SCREENSHOT_SYSTEM_PROMPT):
-        assert "按题目复杂度决定" in prompt
-        assert "以能口播为准" in prompt
-        assert "不硬凑" in prompt
+        assert "不是硬性要求" in prompt
+        assert "篇幅按题目复杂度决定" in prompt
+
+
+def test_normal_prompt_states_project_answer_rules() -> None:
+    """普通题 Prompt 写清三类项目答法：直接问项目、项目相关、上下文不相关。"""
+    prompt = NORMAL_SYSTEM_PROMPT
+
+    assert "直接问求职者本人的项目" in prompt
+    assert "以背景上下文为事实来源" in prompt
+    assert "不要先用一大段通用知识铺垫" in prompt
+    assert "先讲通用基础知识" in prompt
+    assert "一小段说明项目里的类似做法" in prompt
+    assert "不提项目、不编造项目事实" in prompt
 
 
 def test_screenshot_prompt_keeps_normal_protocol() -> None:
-    """截图版继承普通版的回答建议、事件名与禁止栏目。"""
+    """截图版保留普通版的标题建议、事件名与禁止栏目。"""
     for prompt in (NORMAL_SYSTEM_PROMPT, SCREENSHOT_SYSTEM_PROMPT):
-        assert "先给结论" in prompt
-        assert "口播" in prompt
+        assert "宁少勿多" in prompt
+        assert "关键点" in prompt
         for event_type in _EVENT_TYPES:
             assert event_type in prompt
         for column in _FORBIDDEN_COLUMNS:
@@ -504,15 +572,31 @@ def test_coding_submission_mode_inferred_when_auto(
     assert acm[0]["content"] == build_coding_system_prompt("acm")
 
 
-def test_coding_multimodal_uses_coding_prompt(app_config: AppConfig) -> None:
-    """带截图的代码题请求也走代码题的 Prompt。"""
+def test_coding_multimodal_uses_screenshot_prompt(app_config: AppConfig) -> None:
+    """带截图的代码题请求也走截图 Prompt，不再切到代码题多模态 system。"""
     manager = PromptManager(app_config)
     messages = manager.build_multimodal_messages(
         _LEETCODE_QUESTION, _IMAGE_DATA_URL, "coding"
     )
 
-    assert messages[0]["content"].startswith(build_coding_system_prompt("leetcode"))
-    assert CODING_REQUEST_MARKER in messages[0]["content"]
+    assert messages[0]["content"] == SCREENSHOT_SYSTEM_PROMPT
+    assert CODING_REQUEST_MARKER not in messages[0]["content"]
+
+
+def test_multimodal_carries_route_event_for_every_question_type(
+    app_config: AppConfig,
+) -> None:
+    """所有题型的带图请求 system 都带 route 事件与两套协议。"""
+    manager = PromptManager(app_config)
+
+    for question_type in _QUESTION_TYPES:
+        messages = manager.build_multimodal_messages(
+            "解释索引失效", _IMAGE_DATA_URL, question_type
+        )
+        system = messages[0]["content"]
+        assert system == SCREENSHOT_SYSTEM_PROMPT
+        assert '{"event": "route", "kind": "coding"}' in system
+        assert '{"event": "route", "kind": "normal"}' in system
 
 
 def test_coding_multimodal_user_content_is_a_list(app_config: AppConfig) -> None:
@@ -532,12 +616,12 @@ def test_coding_multimodal_user_content_is_a_list(app_config: AppConfig) -> None
 def test_coding_multimodal_text_block_without_question(
     app_config: AppConfig,
 ) -> None:
-    """没有题面文字时，文本块让模型从截图里识别代码题。"""
+    """没有题面文字时，文本块让模型从截图里识别题目。"""
     manager = PromptManager(app_config)
     messages = manager.build_multimodal_messages("", _IMAGE_DATA_URL, "coding")
 
     text = messages[1]["content"][0]["text"]
-    assert "识别截图里的面试代码题目" in text
+    assert text == "请识别截图里的面试题目，理解题目约束后按上述格式回答。"
 
 
 def test_non_coding_multimodal_still_uses_normal_prompt(

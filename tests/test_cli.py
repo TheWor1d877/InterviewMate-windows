@@ -256,6 +256,8 @@ def test_hotkey_screenshot_without_main_process(
         "voice-start",
         "voice-stop",
         "project-mode-toggle",
+        "project-mic-toggle",
+        "project-send-question",
         "context-view-toggle",
         "context-clear",
     ],

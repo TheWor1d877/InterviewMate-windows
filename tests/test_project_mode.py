@@ -3,10 +3,11 @@
 用假引擎（按预定增量出文本）与假后端（设备表可控、开流可失败）覆盖：
 
 - 双流启动/停止生命周期，会话自动开启，重复 start 幂等；
+- 预加载只选设备、建引擎、加载模型，不打开采集流；start 复用已加载的引擎；
 - 两条采集流各自的块喂各自引擎实例，互不串流；
 - 句末标点、单句字数上限、单句时长窗口三种按句落库触发；
-- 停止时补喂队列尾巴并冲刷引擎，最后一句落库；
-- F8 截取窗口：窗口内面试官句标记成问题、考生句不标记、
+- 停止时先关流再补喂队列尾巴并冲刷引擎，尾部句子仍归本题并作为返回值；
+- F10 截取窗口：窗口内面试官句标记成问题、考生句不标记、
   窗口关闭后不再标记、未运行时窗口忽略、停止时窗口自动关闭；
 - 一路引擎异常不拖垮另一路；
 - 回环设备选择：环境变量覆盖、非法环境变量回退、默认扬声器优先、
@@ -375,6 +376,59 @@ async def test_start_twice_opens_one_session(tmp_path: Path) -> None:
     assert len(controller._streams) == 2  # noqa: SLF001
 
 
+async def test_preload_does_not_open_streams(tmp_path: Path) -> None:
+    """预加载只选设备、建引擎、加载模型，不开采集流、不开日志会话。"""
+    controller, dialogue_log, backend, engines = _make_controller(tmp_path)
+
+    await controller.preload()
+
+    assert controller.is_preloaded()
+    assert not controller.is_running()
+    assert controller._streams == []  # noqa: SLF001
+    assert backend.start_calls == []
+    assert not dialogue_log.is_active()
+    assert engines[ROLE_SELF].load_calls == 1
+    assert engines[ROLE_INTERVIEWER].load_calls == 1
+
+
+async def test_start_reuses_preloaded_engines(tmp_path: Path) -> None:
+    """预加载过的引擎在 start 时直接开流，不再加载模型。"""
+    controller, _log, backend, engines = _make_controller(tmp_path)
+
+    await controller.preload()
+    await controller.start()
+
+    assert controller.is_running()
+    assert len(backend.start_calls) == 2
+    assert engines[ROLE_SELF].load_calls == 1
+    assert engines[ROLE_INTERVIEWER].load_calls == 1
+    await controller.stop()
+
+
+async def test_preload_skips_failed_engine(tmp_path: Path) -> None:
+    """一路模型加载失败只跳过该路，另一路照常预加载与开流。"""
+    engines = _make_engines(
+        self_engine=FakeEngine(load_error=RuntimeError("模型缺失"))
+    )
+    controller, _log, _backend, _e = _make_controller(tmp_path, engines=engines)
+
+    await controller.preload()
+
+    assert controller.is_preloaded()
+    await controller.start()
+    assert controller.is_running()
+    assert len(controller._streams) == 1  # noqa: SLF001
+    assert controller._streams[0].role == ROLE_INTERVIEWER  # noqa: SLF001
+    await controller.stop()
+
+
+async def test_stop_returns_empty_when_not_running(tmp_path: Path) -> None:
+    """没在运行时 stop 返回空串。"""
+    controller, _log, _e, _engines = _make_controller(tmp_path)
+
+    assert await controller.stop() == ""
+
+
 async def test_no_devices_start_fails_gracefully(tmp_path: Path) -> None:
     """两路都起不来时记日志返回，不抛异常，is_running 是假。"""
     backend = FakeBackend(devices=[], fail_all=True)
@@ -484,8 +538,30 @@ async def test_stop_flushes_final_sentence(tmp_path: Path) -> None:
     assert engines[ROLE_SELF].flush_calls == 1
 
 
+async def test_stop_returns_sentence_flushed_after_stream_closed(
+    tmp_path: Path,
+) -> None:
+    """停采集时冲刷出的尾部句子仍归入本题，并作为返回值交出去。"""
+    engines = _make_engines(
+        interviewer_engine=FakeEngine(feed_results=["没有标点的尾巴"])
+    )
+    controller, dialogue_log, _b, _e = _make_controller(tmp_path, engines=engines)
+
+    await controller.start()
+    await controller.open_question_window()
+    _push(controller, ROLE_INTERVIEWER)
+    await _spin()
+    assert dialogue_log.full_text == ""  # 还没触发落库
+
+    question = await controller.stop()
+
+    assert question == "没有标点的尾巴"
+    assert f"[面试官] {QUESTION_MARK_PREFIX} 没有标点的尾巴" in dialogue_log.full_text
+    assert engines[ROLE_INTERVIEWER].flush_calls == 1
+
+
 # --------------------------------------------------------------------------
-# F8 截取窗口
+# F10 截取窗口
 # --------------------------------------------------------------------------
 async def test_question_window_marks_interviewer_only(tmp_path: Path) -> None:
     """窗口内的面试官句标记成问题，考生句不标记，关窗后不再标记。"""
@@ -508,6 +584,7 @@ async def test_question_window_marks_interviewer_only(tmp_path: Path) -> None:
 
     assert question_text == "什么是闭包？"
     assert "[面试官] 什么是闭包？" in dialogue_log.full_text
+    assert f"[面试官] {QUESTION_MARK_PREFIX} 什么是闭包？" in dialogue_log.full_text
     assert "[我] 嗯。" in dialogue_log.full_text
     assert dialogue_log.full_text.count(QUESTION_MARK_PREFIX) == 1
     assert len(marked.items) == 1 and marked.items[0].text == "什么是闭包？"
@@ -726,3 +803,48 @@ async def test_refiner_empty_result_falls_back(tmp_path: Path) -> None:
     await controller.stop()
 
     assert "[我] 纠正的句子。" in dialogue_log.full_text
+
+async def test_multiple_sentences_each_refined_and_logged(tmp_path: Path) -> None:
+    engines = _make_engines(
+        interviewer_engine=FakeEngine(feed_results=["第一句。第二句？"])
+    )
+    refiner = FakeRefiner(text="精炼句。")
+    controller, dialogue_log, _b, _e = _make_controller(
+        tmp_path, engines=engines, refiner=refiner
+    )
+    await controller.start()
+    _push(controller, ROLE_INTERVIEWER)
+    await _spin()
+    assert len(refiner.recognize_calls) == 2
+    assert dialogue_log.full_text.count("精炼句。") == 2
+    await controller.stop()
+
+
+async def test_close_window_waits_for_inflight_refinement_once(tmp_path: Path) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowRefiner(FakeRefiner):
+        async def recognize(self, audio: Any, sample_rate: int) -> str:
+            entered.set()
+            await release.wait()
+            return "松键时精炼的问题。"
+
+    refiner = SlowRefiner()
+    controller, dialogue_log, _b, _e = _make_controller(
+        tmp_path,
+        engines=_make_engines(interviewer_engine=FakeEngine(feed_results=["问题。"])),
+        refiner=refiner,
+    )
+    await controller.start()
+    await controller.open_question_window()
+    _push(controller, ROLE_INTERVIEWER)
+    await entered.wait()
+    closing = asyncio.create_task(controller.close_question_window())
+    await _spin()
+    assert not closing.done()
+    release.set()
+    assert await closing == "松键时精炼的问题。"
+    assert await controller.close_question_window() == ""
+    assert dialogue_log.full_text.count(QUESTION_MARK_PREFIX) == 1
+    await controller.stop()

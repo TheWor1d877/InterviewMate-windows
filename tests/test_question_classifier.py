@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import fields
 
+import pytest
+
 from app.core.question_classifier import (
     AsyncQuestionClassifier,
     Classification,
@@ -72,6 +74,33 @@ def test_classify_algorithm_feature_is_coding() -> None:
     result = QuestionClassifier().classify(ALGORITHM_TEXT)
     assert result.question_type == "coding"
     assert "algorithm_feature" in result.matched_rules
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "什么是快速排序",
+        "介绍一下快速排序",
+        "解释一下动态规划的概念",
+        "介绍快速排序的 C++ 实现",
+        "什么是二叉树，它的遍历顺序是什么",
+    ],
+)
+def test_concept_wording_overrides_algorithm_nouns(question: str) -> None:
+    """概念问法优先于算法名词，C++实现仍是简答内容。"""
+    result = QuestionClassifier().classify(question)
+    assert result.question_type == "conceptual"
+    assert result.matched_rules == ("conceptual_feature",)
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["写代码实现快速排序", "请给出快速排序的代码实现", "用 C++ 写完整代码实现二分查找"],
+)
+def test_explicit_coding_request_is_coding(question: str) -> None:
+    """明确要求写代码、代码实现或完整代码时判 coding。"""
+    result = QuestionClassifier().classify(question)
+    assert result.question_type == "coding"
 
 
 def test_classify_system_design_feature_is_system_design() -> None:

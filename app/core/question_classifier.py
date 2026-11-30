@@ -35,6 +35,8 @@ __all__ = [
     "DEBUGGING_MARKERS",
     "CODE_MARKERS",
     "ALGORITHM_MARKERS",
+    "CONCEPTUAL_MARKERS",
+    "CODING_REQUEST_MARKERS",
     "SYSTEM_DESIGN_MARKERS",
 ]
 
@@ -88,6 +90,15 @@ ALGORITHM_MARKERS: tuple[str, ...] = (
     "算法题",
     "leetcode",
     "力扣",
+)
+
+# 知识点问法优先于算法名词：概念题里的实现只是回答内容
+CONCEPTUAL_MARKERS: tuple[str, ...] = (
+    "什么是", "介绍", "解释", "讲讲", "原理", "概念", "区别", "对比",
+)
+CODING_REQUEST_MARKERS: tuple[str, ...] = (
+    "写代码", "编写代码", "写一段代码", "代码实现", "实现代码", "完整代码",
+    "用代码实现", "写出代码", "给出代码", "写个代码", "写程序", "编写程序",
 )
 
 # 系统设计特征，命中判 system_design
@@ -187,6 +198,10 @@ class QuestionClassifier:
         """是否处于强制项目模式。"""
         return self._force_project_mode
 
+    def set_force_project_mode(self, enabled: bool) -> None:
+        """切换强制项目模式；项目模式进入与退出时调用。"""
+        self._force_project_mode = bool(enabled)
+
     def classify(self, text: str) -> Classification:
         """判定题面属于哪种题型，以及是否需要检索项目知识。
 
@@ -239,8 +254,19 @@ class QuestionClassifier:
                 project_scope="full",
             )
 
-        # 规则 3：算法题特征
-        if _contains_any(normalized, ALGORITHM_MARKERS):
+        # 规则 3：明确概念问法优先于算法名词；明确要求代码时仍按代码题
+        conceptual_hit = _contains_any(normalized, CONCEPTUAL_MARKERS)
+        coding_request_hit = _contains_any(normalized, CODING_REQUEST_MARKERS)
+        if conceptual_hit and not coding_request_hit:
+            return Classification(
+                question_type="conceptual",
+                rag_required=self._rag_required(project_hit=project_hit),
+                matched_rules=("conceptual_feature",),
+                project_scope=scope,
+            )
+
+        # 规则 4：算法题特征；概念问法已在上一规则优先处理
+        if coding_request_hit or _contains_any(normalized, ALGORITHM_MARKERS):
             return Classification(
                 question_type="coding",
                 rag_required=self._rag_required(project_hit=project_hit),

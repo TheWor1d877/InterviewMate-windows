@@ -218,6 +218,37 @@ async def test_capture_without_hint_publisher_still_submits() -> None:
     assert question_manager.submissions == [("", DATA_URL)]
 
 
+async def test_capture_image_returns_data_url_and_does_not_submit() -> None:
+    """只采集给项目模式挂图用：返回 data URL，不提交，也不清提示位。"""
+    hints = HintRecorder()
+    manager, backend, processor, question_manager = make_manager(
+        hint_publisher=hints
+    )
+
+    image = await manager.capture_image()
+
+    assert image == DATA_URL
+    assert backend.capture_count == 1
+    assert processor.processed == [RAW_BYTES]
+    assert question_manager.submissions == []
+    assert hints.hints == [SCREENSHOT_HINT]
+
+
+async def test_capture_image_failure_returns_none_with_error_hint() -> None:
+    """采集失败时返回 None，提示位是 E_SCREENSHOT，不提交。"""
+    hints = HintRecorder()
+    manager, _backend, _processor, question_manager = make_manager(
+        backend=FakeBackend(error=ScreenshotError("截图接口不可用")),
+        hint_publisher=hints,
+    )
+
+    assert await manager.capture_image() is None
+
+    assert question_manager.submissions == []
+    assert hints.hints[-1].startswith("E_SCREENSHOT")
+    assert "截图接口不可用" in hints.hints[-1]
+
+
 async def test_router_marks_screenshot_started_and_finished_on_every_path() -> None:
     """挂了输入路由器时，成功与失败都各标记一次开始与结束。"""
     success_router = FakeRouter()

@@ -78,7 +78,7 @@ def _config_data(
     ui.update(ui_overrides)
     hotkey_values: dict[str, Any] = {
         "voice_toggle": "F8",
-        "screenshot": "F9",
+        "screenshot": "F7",
         "new_question": "ctrl+n",
         "cancel": "escape",
         "reanalyze": "F10",
@@ -272,12 +272,13 @@ async def test_compose_contains_four_part_types() -> None:
 
 
 async def test_layout_has_four_sections_in_order() -> None:
-    """主布局是「状态栏 + 左右两栏 + 底部输入区 + 快捷键提示栏」四段结构，顺序固定。"""
+    """普通模式是「状态栏 + 左右两栏 + 底部输入区 + 快捷键提示栏」四段可见结构。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
         await pilot.pause()
         layout = app.query_one(MainLayout)
-        children = list(layout.children)
+        # 项目模式的上下文视图与按钮条也挂在布局里，普通模式下不显示
+        children = [child for child in layout.children if child.display]
         assert len(children) == 4
         assert isinstance(children[0], StatusBar)
         assert isinstance(children[1], NormalView)
@@ -395,16 +396,33 @@ async def test_new_question_clears_the_question_header() -> None:
 # 底部快捷键提示栏
 # ----------------------------------------------------------------------
 async def test_hotkey_bar_lists_available_shortcuts() -> None:
-    """提示栏列出能用的快捷键，退出键固定在右边。"""
+    """提示栏列出普通模式能用的快捷键，退出键固定在右边。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
         await pilot.pause()
         bar = app.query_one(HotkeyBar)
         text = bar.query_one("#hotkey-main").render()
+        assert "F7 截图" in text
         assert "Enter 提交" in text
+        assert "F8 说话" in text
+        assert "F10 重分析" in text
+        assert "F9 项目模式" in text
         assert "Ctrl+N 新问题" in text
         assert "Esc 取消" in text
+        assert "Shift+Enter 换行" in text
         assert "Ctrl+Q 退出" in str(bar.query_one("#hotkey-exit").render())
+
+
+async def test_normal_hotkeys_exclude_project_only_items() -> None:
+    """普通模式提示不出现项目模式才有的开关麦与发送上一句。"""
+    app = InterviewMateApp(config=make_config())
+    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
+        await pilot.pause()
+        text = app.query_one(HotkeyBar).query_one("#hotkey-main").render()
+        assert "开始/结束采集" not in text
+        assert "发送上一句" not in text
+        # 截图只列一次，重复项会被去掉
+        assert text.count("截图") == 1
 
 
 async def test_hotkey_bar_follows_config_keys() -> None:
@@ -414,6 +432,37 @@ async def test_hotkey_bar_follows_config_keys() -> None:
         await pilot.pause()
         text = app.query_one(HotkeyBar).query_one("#hotkey-main").render()
         assert "Ctrl+K 新问题" in text
+
+
+async def test_project_mode_swaps_input_for_action_bar() -> None:
+    """进入项目模式后输入框换成按钮条，快捷键提示换成项目模式那五项。"""
+    app = InterviewMateApp(config=make_config())
+    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
+        app.project.toggle_project_mode()
+        await pilot.pause()
+        await pilot.pause()
+        assert app.query_one(QuestionInputPanel).display is False
+        assert app.query_one("#project-bar").display is True
+        hints = app.query_one(HotkeyBar).query_one("#hotkey-main").render()
+        for text in ("F9 退出项目", "F10 开始/结束采集", "F11 发送上一句", "F7 截图", "F3 来源"):
+            assert text in hints
+
+        app.project.toggle_project_mode()
+        await pilot.pause()
+        assert app.query_one(QuestionInputPanel).display is True
+        assert app.query_one("#project-bar").display is False
+        assert "F7 截图" in app.query_one(HotkeyBar).query_one("#hotkey-main").render()
+
+
+async def test_narrow_project_hints_keep_exit_and_next_step() -> None:
+    """窄终端省略次要项，但退出项目与发送上一句提示保留。"""
+    app = InterviewMateApp(config=make_config())
+    async with app.run_test(size=(NARROW_WIDTH, 24)) as pilot:
+        app.query_one(MainLayout).set_project_mode(True)
+        await pilot.pause()
+        hints = app.query_one(HotkeyBar).query_one("#hotkey-main").render()
+        assert "F9" in hints and "F11" in hints
+        assert "Ctrl+Q 退出" in str(app.query_one("#hotkey-exit").render())
 
 
 async def test_hotkey_bar_sits_below_the_input() -> None:
@@ -804,7 +853,7 @@ async def test_app_builds_its_own_bus_when_none_given() -> None:
 # 快捷键
 # ----------------------------------------------------------------------
 async def test_bindings_cover_eight_shortcuts() -> None:
-    """快捷键按配置绑定，六个来自 hotkeys 段，两个退出键固定。
+    """快捷键按配置绑定，八个来自 hotkeys 段，两个退出键固定。
 
     F8 按住说话由 AHK 全局热键处理，不在界面绑定，
     见《5-语音输入与流式ASR》F8 交互一节。
@@ -813,10 +862,12 @@ async def test_bindings_cover_eight_shortcuts() -> None:
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app.hotkey_bindings == {
-            "f9": "screenshot",
+            "f7": "screenshot",
+            "f9": "project_mode_toggle",
+            "f10": "project_mic_toggle",
+            "f11": "project_send",
             "ctrl+n": "new_question",
             "escape": "cancel",
-            "f10": "reanalyze",
             "f3": "show_rag_sources",
             "q": "quit",
         }
@@ -873,7 +924,7 @@ async def test_f8_is_not_bound_in_the_ui() -> None:
 
 
 async def test_screenshot_calls_manager_when_not_marked() -> None:
-    """没标记全局热键时，F9 照旧调截图管理器。"""
+    """没标记全局热键时，F7 照旧调截图管理器。"""
     manager = _FakeScreenshotManager()
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
@@ -885,7 +936,7 @@ async def test_screenshot_calls_manager_when_not_marked() -> None:
 
 
 async def test_mark_global_hotkeys_active_stops_screenshot() -> None:
-    """标记全局热键后，F9 不再调截图管理器。"""
+    """标记全局热键后，F7 不再调截图管理器。"""
     manager = _FakeScreenshotManager()
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
@@ -898,8 +949,8 @@ async def test_mark_global_hotkeys_active_stops_screenshot() -> None:
         assert manager.captures == 0
 
 
-async def test_global_hotkeys_mark_keeps_f9_binding() -> None:
-    """标记全局热键不改绑定，f9 照旧在 hotkey_bindings 里。"""
+async def test_global_hotkeys_mark_keeps_function_bindings() -> None:
+    """标记全局热键不改绑定，f7、f10 照旧在 hotkey_bindings 里。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -908,7 +959,26 @@ async def test_global_hotkeys_mark_keeps_f9_binding() -> None:
         await pilot.pause()
         assert app.hotkey_bindings == before
         assert "f8" not in app.hotkey_bindings
-        assert app.hotkey_bindings["f9"] == "screenshot"
+        assert app.hotkey_bindings["f7"] == "screenshot"
+        assert app.hotkey_bindings["f10"] == "project_mic_toggle"
+
+
+async def test_acknowledge_action_does_not_write_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """动作确认只记日志，不覆盖状态提示。"""
+    app = InterviewMateApp(config=make_config())
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        status_bar = app.query_one(StatusBar)
+        status_bar.set_hint("保留业务提示")
+
+        def unexpected_hint(_text: str) -> None:
+            raise AssertionError("acknowledge_action 不应调用 set_hint")
+
+        monkeypatch.setattr(status_bar, "set_hint", unexpected_hint)
+        app.acknowledge_action("project-mode-toggle")
+        await pilot.pause()
 
 
 async def test_quit_action_exits_app() -> None:

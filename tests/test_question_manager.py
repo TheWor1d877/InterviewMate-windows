@@ -20,7 +20,7 @@ import pytest
 from app.config import AppConfig, load_config
 from app.core.exceptions import ModelAuthError, ModelTimeoutError
 from app.core.question_classifier import Classification
-from app.core.question_manager import QuestionManager
+from app.core.question_manager import QuestionManager, RetrievalFunc
 from app.inputs.text_input import build_text_input
 from app.llm.prompt_manager import PromptManager
 
@@ -168,11 +168,13 @@ def make_manager(
     sink: FakeSink | None = None,
     stale_request_id: str | None = None,
     llm_classifier: FakeLLMClassifier | None = None,
+    retrieve: RetrievalFunc | None = None,
 ) -> tuple[QuestionManager, FakeClient, list[FakeParser], FakeSink]:
     """搭一套假实现，返回管理器与三个假对象。
 
     :param stale_request_id: 非空时，工厂造出来的解析器都产出这个请求标识的事件，
         用来模拟旧请求的事件。
+    :param retrieve: 检索回调，不给时不检索。
     """
     config: AppConfig = load_config()
     client = client if client is not None else FakeClient(chunks=["片段一", "片段二"])
@@ -198,6 +200,7 @@ def make_manager(
         sink,
         build_messages,
         build_multimodal_messages=PromptManager(config).build_multimodal_messages,
+        retrieve=retrieve,
         llm_classifier=llm_classifier,
     )
     return manager, client, parsers, sink
@@ -634,6 +637,53 @@ async def test_multimodal_client_error_does_not_raise() -> None:
     assert sink.errors == [("E_MODEL_AUTH", "密钥无效")]
 
 
+async def test_screenshot_skips_classifier() -> None:
+    """截图题不请求分类模型，固定按代码题处理。"""
+    classifier = FakeLLMClassifier(error=AssertionError("截图题不应请求分类模型"))
+    manager, client, _parsers, _sink = make_manager(llm_classifier=classifier)
+
+    await manager.submit_text("", image_data_url=IMAGE_DATA_URL)
+    await _wait_request_done(manager)
+
+    session = manager.current_session
+    assert session is not None
+    assert session.question_type == "coding"
+    assert session.rag_required is False
+    assert session.project_scope == "none"
+    assert classifier.calls == []
+    assert len(client.multimodal_calls) == 1
+
+
+async def test_screenshot_with_voice_text_also_skips_classifier() -> None:
+    """截图带语音文字时同样不走分类模型，语音文字不作判题依据。"""
+    classifier = FakeLLMClassifier(error=AssertionError("截图题不应请求分类模型"))
+    manager, client, _parsers, _sink = make_manager(llm_classifier=classifier)
+    manager.set_voice_text(VOICE_TEXT)
+
+    await manager.submit_text("", image_data_url=IMAGE_DATA_URL)
+    await _wait_request_done(manager)
+
+    session = manager.current_session
+    assert session is not None
+    assert session.question_type == "coding"
+    assert classifier.calls == []
+    assert len(client.multimodal_calls) == 1
+
+
+async def test_screenshot_reanalyze_skips_classifier() -> None:
+    """带图会话重新分析同样不请求分类模型。"""
+    classifier = FakeLLMClassifier(error=AssertionError("截图题不应请求分类模型"))
+    manager, client, _parsers, _sink = make_manager(llm_classifier=classifier)
+
+    await manager.submit_text("", image_data_url=IMAGE_DATA_URL)
+    await _wait_request_done(manager)
+    await manager.reanalyze()
+    await _wait_request_done(manager)
+
+    assert classifier.calls == []
+    assert len(client.multimodal_calls) == 2
+
+
 # ----------------------------------------------------------------------
 # 模型题型判定的接线：命中生效、失败回退、缓存复用
 # ----------------------------------------------------------------------
@@ -724,3 +774,59 @@ async def test_new_question_clears_classification_cache() -> None:
 
     assert classifier.calls == [QUESTION_ONE, QUESTION_ONE]
     assert len(client.calls) == 2
+
+
+# ----------------------------------------------------------------------
+# 项目模式
+# ----------------------------------------------------------------------
+
+
+class FakeRetriever:
+    """假检索回调，记录查询，返回固定的上下文。"""
+
+    def __init__(self, context: str | None = "项目资料") -> None:
+        self.context = context
+        self.queries: list[str] = []
+
+    async def __call__(self, query: str) -> tuple[str | None, list[dict]]:
+        self.queries.append(query)
+        return self.context, []
+
+
+async def test_project_mode_skips_classifier_and_retrieves() -> None:
+    """项目模式下不请求分类模型，普通知识题也检索。"""
+    classifier = FakeLLMClassifier(error=AssertionError("项目模式不应请求分类模型"))
+    retriever = FakeRetriever()
+    manager, client, _parsers, _sink = make_manager(
+        llm_classifier=classifier, retrieve=retriever
+    )
+
+    manager.set_project_mode(True)
+    await manager.submit_text(QUESTION_TWO)
+
+    session = manager.current_session
+    assert session is not None
+    assert session.question_type == "conceptual"
+    assert session.rag_required is True
+    assert classifier.calls == []
+    assert retriever.queries == [QUESTION_TWO]
+    assert len(client.calls) == 1
+
+
+async def test_project_mode_exit_restores_classifier() -> None:
+    """退出项目模式后恢复模型判定，普通知识题不再检索。"""
+    classifier = FakeLLMClassifier()
+    retriever = FakeRetriever()
+    manager, _client, _parsers, _sink = make_manager(
+        llm_classifier=classifier, retrieve=retriever
+    )
+
+    manager.set_project_mode(True)
+    manager.set_project_mode(False)
+    await manager.submit_text(QUESTION_TWO)
+
+    session = manager.current_session
+    assert session is not None
+    assert session.rag_required is False
+    assert classifier.calls == [QUESTION_TWO]
+    assert retriever.queries == []

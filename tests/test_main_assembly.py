@@ -23,6 +23,7 @@ import logging
 
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -855,3 +856,228 @@ async def test_model_provider_assembles_model_classifier() -> None:
     assert session.rag_required is False
     assert len(client.complete_calls) == 1
     assert len(client.calls) == 1
+
+
+# ----------------------------------------------------------------------
+# 分类模型：地址、名字与密钥取 config.classifier，超时随客户端走
+# ----------------------------------------------------------------------
+def test_select_classifier_client_uses_independent_model() -> None:
+    """配了分类模型时另建一个客户端，地址与名字取 classifier 段。"""
+    config = app.config.load_config()
+    config.classifier.base_url = "https://classifier.invalid/v1"
+    config.classifier.name = "free-glm"
+    config.classifier.api_key = "classifier-key"
+
+    client = app.main.select_classifier_client(config)
+
+    assert client is not app.main.select_client(config)
+    assert client._config.model.name == "free-glm"
+    assert client._config.model.base_url == "https://classifier.invalid/v1"
+
+
+def test_select_classifier_client_falls_back_to_main_model() -> None:
+    """没配分类模型的名字时复用主回答模型的客户端。"""
+    config = app.config.load_config()
+    config.classifier.name = ""
+
+    client = app.main.select_classifier_client(config)
+
+    assert client._config.model.name == config.model.name
+
+
+async def test_model_classifier_uses_classifier_timeout() -> None:
+    """模型判定器的超时取 config.classifier.timeout，不跟主客户端走。"""
+    ui = FakeApp()
+    config = _config(llm="openai")
+    config.classifier.timeout = 7.5
+    client = FakeClassifierClient(
+        '{"type": "conceptual", "project_scope": "none", "reason": "通用知识"}'
+    )
+
+    manager = app.main.assemble_manager(
+        config, client, ui, classifier_client=client
+    )
+
+    assert manager._llm_classifier is not None
+    assert manager._llm_classifier._timeout == 7.5
+
+
+# ----------------------------------------------------------------------
+# 预热：流式 ASR 与 SenseVoice 各自加载，失败互不影响
+# ----------------------------------------------------------------------
+async def test_warmup_loads_streaming_asr_and_refiner() -> None:
+    """warmup 确保流式 ASR 与 SenseVoice 精修模型都已加载。"""
+    state = app.main.MainState()
+    engine = FakeEngine()
+    refiner = FakeEngine()
+    state._voice = SimpleNamespace(
+        asr_provider="funasr", engine=engine, refiner=refiner
+    )
+
+    assert await state._warmup_asr() == "ready"
+    assert engine.loaded == 1
+    assert refiner.loaded == 1
+
+
+async def test_warmup_keeps_asr_ready_when_refiner_fails() -> None:
+    """SenseVoice 加载失败只记日志，流式 ASR 的状态照常返回。"""
+    state = app.main.MainState()
+    engine = FakeEngine()
+    refiner = _FailingEngine()
+    state._voice = SimpleNamespace(
+        asr_provider="funasr", engine=engine, refiner=refiner
+    )
+
+    assert await state._warmup_asr() == "ready"
+    assert engine.loaded == 1
+    assert refiner.attempts == 1
+
+
+# ----------------------------------------------------------------------
+# Dify 定时保活：只对真实 Dify 生效，状态变化才发布
+# ----------------------------------------------------------------------
+async def test_keep_dify_warm_skips_non_dify_provider() -> None:
+    """后端不是 Dify 时保活任务直接结束，不发任何请求。"""
+
+    class FakeProvider:
+        async def warm(self) -> None:
+            raise AssertionError("非 Dify 后端不应保活")
+
+    retrieval = app.main.RetrievalChain(
+        provider=FakeProvider(),
+        provider_name="mock",
+        retrieve=_never_retrieved,
+        on_sources=lambda _sources: None,
+    )
+
+    await asyncio.wait_for(
+        app.main.keep_dify_warm(retrieval, None, interval=0.01), 1
+    )
+
+
+async def test_keep_dify_warm_publishes_ready_once() -> None:
+    """保活成功把 DIFY 状态推到 ready，状态不变时不重复发布。"""
+    warmed = asyncio.Event()
+    calls: list[int] = []
+    published: list[str] = []
+
+    class FakeProvider:
+        async def warm(self) -> None:
+            calls.append(1)
+            warmed.set()
+
+    class FakeState:
+        dify_state = app.main.DIFY_STATE_DEGRADED
+
+        async def publish_dify(self, value: str) -> None:
+            published.append(value)
+
+    retrieval = app.main.RetrievalChain(
+        provider=FakeProvider(),
+        provider_name="dify",
+        retrieve=_never_retrieved,
+        on_sources=lambda _sources: None,
+    )
+
+    task = asyncio.create_task(
+        app.main.keep_dify_warm(retrieval, FakeState(), interval=0.001)
+    )
+    await asyncio.wait_for(warmed.wait(), 1)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert len(calls) >= 1
+    assert published == [app.main.DIFY_STATE_READY]
+
+
+async def test_keep_dify_warm_marks_degraded_on_failure() -> None:
+    """保活失败把 DIFY 状态推到 degraded，不抛异常。"""
+    failed = asyncio.Event()
+    published: list[str] = []
+
+    class FakeProvider:
+        async def warm(self) -> None:
+            failed.set()
+            raise TransportError("连不上")
+
+    class FakeState:
+        dify_state = app.main.DIFY_STATE_READY
+
+        async def publish_dify(self, value: str) -> None:
+            published.append(value)
+
+    retrieval = app.main.RetrievalChain(
+        provider=FakeProvider(),
+        provider_name="dify",
+        retrieve=_never_retrieved,
+        on_sources=lambda _sources: None,
+    )
+
+    task = asyncio.create_task(
+        app.main.keep_dify_warm(retrieval, FakeState(), interval=0.001)
+    )
+    await asyncio.wait_for(failed.wait(), 1)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert published == [app.main.DIFY_STATE_DEGRADED]
+
+
+async def test_keep_dify_warm_interval_defaults_to_thirty_seconds() -> None:
+    """保活间隔常量是 30 秒，预热之后按它定时触发。"""
+    assert app.main.DIFY_KEEPALIVE_SECONDS == 30.0
+
+
+async def test_keep_dify_warm_sends_top_k_one_without_warm_hook() -> None:
+    """检索后端没有 warm 时按请求构造发一次 top_k=1 的检索，不取来源。"""
+    posted: list[dict[str, Any]] = []
+    warmed = asyncio.Event()
+
+    class FakeProvider:
+        _model_key = "retrieval_setting"
+
+        def _build_payload(self, query: str) -> dict[str, Any]:
+            return {"query": query, "retrieval_setting": {"top_k": 4}}
+
+        async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+            posted.append(payload)
+            warmed.set()
+            return {"records": []}
+
+    class FakeState:
+        dify_state = app.main.DIFY_STATE_OFFLINE
+
+        async def publish_dify(self, value: str) -> None:
+            return None
+
+    retrieval = app.main.RetrievalChain(
+        provider=FakeProvider(),
+        provider_name="dify",
+        retrieve=_never_retrieved,
+        on_sources=lambda _sources: None,
+    )
+
+    task = asyncio.create_task(
+        app.main.keep_dify_warm(retrieval, FakeState(), interval=0.001)
+    )
+    await asyncio.wait_for(warmed.wait(), 1)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert posted[0]["retrieval_setting"]["top_k"] == 1
+
+
+async def _never_retrieved(query: str) -> tuple[str | None, list[dict[str, Any]]]:
+    raise AssertionError(f"保活不应触发真实检索：{query}")
+
+
+class _FailingEngine:
+    """加载一定失败的假引擎，用来验精修模型失败不影响流式 ASR。"""
+
+    def __init__(self) -> None:
+        self.attempts = 0
+
+    async def ensure_loaded(self) -> None:
+        """每次加载都抛异常。"""
+        self.attempts += 1
+        raise RuntimeError("模型加载失败")

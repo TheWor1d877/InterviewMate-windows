@@ -293,8 +293,8 @@ async def test_plain_question_does_not_call_retrieve() -> None:
     assert session.retrieval_missing is False
 
 
-async def test_multimodal_request_also_carries_context() -> None:
-    """带图请求同样带上检索上下文。"""
+async def test_multimodal_request_does_not_retrieve() -> None:
+    """带图请求按截图题处理，不检索，也不带检索上下文。"""
     retriever = FakeRetriever()
     multimodal = RecordingMultimodalBuilder()
     manager, client, _sink = make_manager(
@@ -305,9 +305,13 @@ async def test_multimodal_request_also_carries_context() -> None:
     await manager.submit_text(QUESTION_PROJECT, image_data_url=IMAGE_DATA_URL)
     await _wait_request_done(manager)
 
-    assert retriever.queries == [QUESTION_PROJECT]
-    assert multimodal.calls[0][3] == CONTEXT_TEXT
+    assert retriever.queries == []
+    assert multimodal.calls[0][2] == "coding"
+    assert multimodal.calls[0][3] is None
     assert len(client.multimodal_calls) == 1
+    session = manager.current_session
+    assert session is not None
+    assert session.question_type == "coding"
 
 
 async def test_reanalyze_retrieves_again() -> None:

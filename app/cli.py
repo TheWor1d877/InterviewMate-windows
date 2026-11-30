@@ -84,14 +84,17 @@ DEFAULT_CONFIG_ARG: str = "config/config.yaml"
 # hotkey 子动作到 socket action 的映射，取值见《2-骨架与配置》进程通信一节。
 # voice-start 与 voice-stop 是 AHK F8 按下/松开用的按住动作；
 # voice-toggle 保留向后兼容，CLI 手动调用仍可用；
-# project-mode-toggle、context-view-toggle、context-clear 对应
-# AHK F9/F10/F11 的一按一触发动作。
+# project-mode-toggle、project-mic-toggle、project-send-question 对应
+# AHK F9/F10/F11 的一按一触发动作；
+# context-view-toggle、context-clear 供手动查看与清空上下文。
 _HOTKEY_ACTIONS: dict[str, str] = {
     "voice-toggle": "voice-toggle",
     "voice-start": "voice-start",
     "voice-stop": "voice-stop",
     "screenshot": "screenshot",
     "project-mode-toggle": "project-mode-toggle",
+    "project-mic-toggle": "project-mic-toggle",
+    "project-send-question": "project-send-question",
     "context-view-toggle": "context-view-toggle",
     "context-clear": "context-clear",
 }
@@ -165,7 +168,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", metavar="子命令", required=True)
     subparsers.add_parser("start", help="启动主进程", parents=[common])
-    subparsers.add_parser("warmup", help="通知主进程预热", parents=[common])
+    subparsers.add_parser(
+        "warmup",
+        help="手动重试主进程预热（启动后已自动预热一次）",
+        parents=[common],
+    )
     subparsers.add_parser("stop", help="停止主进程", parents=[common])
     subparsers.add_parser("status", help="打印运行状态", parents=[common])
     subparsers.add_parser("test", help="只读自检", parents=[common])
@@ -310,8 +317,9 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def cmd_warmup(args: argparse.Namespace) -> int:
-    """通知主进程预热。
+    """手动重试主进程预热。
 
+    界面装配完成后主进程已经自动预热过一次，这里是对那次失败的再次触发；
     主进程在运行时发 ``warmup`` 动作；不在运行时只做环境检查与可用性检查，
     输出里不声称模型已经驻留内存。
 

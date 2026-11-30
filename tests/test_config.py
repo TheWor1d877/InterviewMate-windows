@@ -140,6 +140,7 @@ def test_default_config_top_level_keys() -> None:
         "asr",
         "screenshot",
         "model",
+        "classifier",
         "rag",
         "dify",
         "coding",
@@ -642,11 +643,29 @@ def test_env_overrides_dify_section(
     assert getattr(config.dify, field) == value
 
 
+def test_env_overrides_classifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLASSIFIER_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("CLASSIFIER_NAME", "free-glm")
+    monkeypatch.setenv("CLASSIFIER_API_KEY", "classifier-key")
+    monkeypatch.setenv("CLASSIFIER_TIMEOUT", "1.2")
+    config = load_config(_write_config(tmp_path, _base_config()))
+    assert config.classifier.base_url == "https://example.invalid/v1"
+    assert config.classifier.name == "free-glm"
+    assert config.classifier.api_key == "classifier-key"
+    assert config.classifier.timeout == 1.2
+
+
 def test_env_override_targets_are_documented() -> None:
-    """只映射有对应配置项的五个环境变量。"""
+    """环境变量只映射到对应配置项。"""
     assert ENV_OVERRIDES == {
         "MODEL_BASE_URL": ("model", "base_url"),
         "MODEL_NAME": ("model", "name"),
+        "CLASSIFIER_BASE_URL": ("classifier", "base_url"),
+        "CLASSIFIER_NAME": ("classifier", "name"),
+        "CLASSIFIER_API_KEY": ("classifier", "api_key"),
+        "CLASSIFIER_TIMEOUT": ("classifier", "timeout"),
         "DIFY_BASE_URL": ("dify", "base_url"),
         "DIFY_DATASET_ID": ("dify", "dataset_id"),
         "DIFY_DATASET_API_KEY": ("dify", "api_key"),

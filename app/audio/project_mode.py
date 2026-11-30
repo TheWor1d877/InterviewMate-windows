@@ -15,10 +15,11 @@
 - 按句落库：句末标点、单句字数上限、单句时长上限任一触发，就把当前句
   写进对话日志；部分结果经事件总线发 ``dialogue.partial``，完整句子发
   ``dialogue.sentence`` 与 ``dialogue.sentence_logged``；
-- F8 截取窗口：按下开始窗口，窗口期间落库的面试官句子在松开时逐句
-  标记成问题，返回拼接的问题文本给集成层触发回答；
+- F9 进入项目模式只预加载：选设备、建两路引擎并加载模型，不开采集流；
+  F10 只启停两路采集，不提交问题；停止时冲刷两路引擎，尾部句子照常写进
+  对话日志；发哪一句由集成层的 F11 取日志最后一句决定；
 - 角色只按物理来源区分，不做说话人分离、不做回声对冲：说话串了由
-  人工重开一轮（对话日志 ``clear``）处理；
+  人工清空上下文（对话日志 ``clear``）处理；
 - 一路故障不拖垮另一路：引擎加载失败、开流失败、块解码失败都记日志后
   该路跳过或继续，另一路照常跑。两路都起不来时 :meth:`start` 记日志
   返回，``is_running`` 保持假，不抛异常。
@@ -134,6 +135,11 @@ class ProjectModeController:
         流式结果。给了的话每句落库前用整段句音频重识别加热词纠正，
         失败退回流式文本（同样过热词纠正），
         见《5-语音输入与流式ASR》「重识别与热词纠正」一节。
+
+    预加载与采集分开：:meth:`preload` 只选设备、建引擎、加载模型，
+    不打开采集流；:meth:`start` 才开流，:meth:`stop` 停流并冲刷。
+    :meth:`stop` 在窗口开着时仍会返回窗口内的问题文本，集成层当前不打开
+    窗口，发哪一句由 F11 决定。
     """
 
     def __init__(
@@ -169,9 +175,16 @@ class ProjectModeController:
         self._streams: list[_RoleStream] = []
         self._pump_tasks: list[asyncio.Task[None]] = []
         self._running = False
-        # F8 截取窗口：开着时落库的面试官句子先收集，松开时标记成问题
+        # 预加载结果：两路设备编号与已加载的引擎，按角色取用
+        self._preloaded = False
+        self._devices: tuple[int | None, int | None] = (None, None)
+        self._engines: dict[str, Any] = {}
+        # F10 截取窗口：开着时落库的面试官句子先收集，再按一次标记成问题
         self._window_open = False
-        self._window_sentences: list[str] = []
+        self._window_generation = 0
+        # (窗口代次, 文本)：重识别完成后按进入时的代次归队，关窗不丢在途句。
+        self._window_pending: list[tuple[int, str]] = []
+        self._window_inflight: set[asyncio.Task[Any]] = set()
 
     # ------------------------------------------------------------------
     # 属性
@@ -185,27 +198,80 @@ class ProjectModeController:
         """双流转写是不是开着。"""
         return self._running
 
+    def is_preloaded(self) -> bool:
+        """两路引擎是不是至少有一路可用：预加载过且没在采集也能判断。"""
+        return bool(self._engines)
+
+    @property
+    def window_open(self) -> bool:
+        """问题截取窗口是不是开着。"""
+        return self._window_open
+
     # ------------------------------------------------------------------
     # 启停
     # ------------------------------------------------------------------
+    async def preload(self) -> None:
+        """只预加载：选设备、建两路引擎并加载模型，不打开采集流。
+
+        进入项目模式时调用一次，模型加载的几秒不落在 F10 上；重复调用
+        是空操作。一路引擎建不出来或加载失败时记日志跳过该路，另一路
+        照常可用，两路都失败时 :meth:`is_preloaded` 保持假。
+        """
+        if self._preloaded:
+            return
+        mic_device, loopback_device = await self._select_devices()
+        self._devices = (mic_device, loopback_device)
+        engines: dict[str, Any] = {}
+        for role in (ROLE_SELF, ROLE_INTERVIEWER):
+            engine = self._build_engine(role)
+            if engine is None:
+                continue
+            try:
+                await engine.ensure_loaded()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_event(
+                    "project_mode.engine_load_failed",
+                    f"「{role}」一路的 ASR 引擎加载失败，该路跳过：{exc}",
+                    level="ERROR",
+                    error=str(exc),
+                    role=role,
+                )
+                continue
+            engines[role] = engine
+        self._engines = engines
+        # 两路都没加载成功时保持未预加载，下次进入项目模式能重试
+        self._preloaded = bool(engines)
+        log_event(
+            "project_mode.preloaded",
+            "项目模式已预加载，采集流未打开",
+            level="INFO" if engines else "ERROR",
+            engines=len(engines),
+            mic_device=mic_device,
+            loopback_device=loopback_device,
+        )
+
     async def start(self) -> None:
         """开始双流转写。
 
-        会话未开就先开一个；然后选设备（麦克风 + 回环）、懒加载两路
-        各自的引擎、开两条采集流。一路起不来就跳过该路（记日志），
-        另一路照常跑；两路都起不来时记日志返回，不抛异常。
+        没预加载时先预加载；会话未开就先开一个；然后按预加载选好的设备
+        开两条采集流。一路起不来就跳过该路（记日志），另一路照常跑；
+        两路都起不来时记日志返回，不抛异常。
 
         重复调用是空操作。
         """
         if self._running:
             return
+        if not self._preloaded:
+            await self.preload()
         if not self._dialogue_log.is_active():
             session_id = self._dialogue_log.start_session()
             await self._publish(
                 DialogueSessionStarted(ts=now_ts(), session_id=session_id)
             )
 
-        mic_device, loopback_device = await self._select_devices()
+        mic_device, loopback_device = self._devices
         self._streams = []
         for role, source, device in (
             (ROLE_SELF, SOURCE_MICROPHONE, mic_device),
@@ -214,7 +280,7 @@ class ProjectModeController:
             # 回环没选到端点编号时跳过这一路：不能拿默认输入设备当回环
             if role == ROLE_INTERVIEWER and device is None:
                 continue
-            stream = await self._open_role(role, source, device)
+            stream = await self._open_stream(role, source, device)
             if stream is not None:
                 self._streams.append(stream)
 
@@ -244,20 +310,19 @@ class ProjectModeController:
             )
         )
 
-    async def stop(self) -> None:
-        """停止双流转写。
+    async def stop(self) -> str:
+        """停止双流转写，窗口开着时返回窗口内的问题文本。
 
-        截取窗口还开着时先关掉（窗口里收集的面试官句子补标记）；
-        收掉取块任务、关流，把队列里没喂完的块补喂，冲刷两路引擎，
-        各自的尾巴作为最后一句落库。对话日志文件保留，会话不封存。
+        顺序：收掉取块任务 → 关两路采集流 → 把队列里没喂完的块补喂
+        → 冲刷两路引擎（尾巴作为最后一句仍归本题）→ 窗口开着才关窗拿
+        问题文本。窗口最后才关，冲刷出的尾部句子才落得进本题。
 
-        没在运行时是空操作。
+        集成层当前不打开问题截取窗口，发哪一句由 F11 决定，返回值不被使用。
+        对话日志文件保留，会话不封存。没在运行时返回空串。
         """
         if not self._running:
-            return
+            return ""
         self._running = False
-        if self._window_open:
-            await self.close_question_window()
 
         tasks = self._pump_tasks
         self._pump_tasks = []
@@ -274,22 +339,29 @@ class ProjectModeController:
             await self._flush_role(stream)
         self._streams = []
 
+        # 窗口在冲刷之后关：尾部句子也能进本题
+        question = ""
+        if self._window_open:
+            question = await self.close_question_window()
+
         log_event(
             "project_mode.stopped",
             "项目模式双流转写已停止",
             session_id=self._dialogue_log.session_id or "",
+            questions=len(question.splitlines()),
         )
         await self._publish(
             ProjectModeStopped(
                 ts=now_ts(), session_id=self._dialogue_log.session_id or ""
             )
         )
+        return question
 
     # ------------------------------------------------------------------
-    # F8 截取窗口
+    # F10 截取窗口
     # ------------------------------------------------------------------
     async def open_question_window(self) -> None:
-        """F8 按下：开始截取窗口。
+        """项目模式下 F10 第一次按下：开始截取窗口。
 
         窗口期间落库的面试官句子先收集起来，松开时逐句标记成问题。
         没在运行时忽略；窗口已开时是空操作。
@@ -305,7 +377,7 @@ class ProjectModeController:
         if self._window_open:
             return
         self._window_open = True
-        self._window_sentences = []
+        self._window_generation += 1
         log_event(
             "project_mode.question_window_opened",
             "截取窗口开始",
@@ -313,7 +385,7 @@ class ProjectModeController:
         )
 
     async def close_question_window(self) -> str:
-        """F8 松开：把窗口内的面试官句子标记成问题，返回问题文本。
+        """项目模式下 F10 第二次按下：把窗口内的面试官句子标记成问题，返回问题文本。
 
         标记动作是逐句往对话日志追加 ``**[问题]**`` 行，返回值是拼接好
         的问题文本（换行分隔），集成层拿去触发回答。
@@ -331,13 +403,33 @@ class ProjectModeController:
             )
             return ""
         self._window_open = False
-        sentences = self._window_sentences
-        self._window_sentences = []
+        generation = self._window_generation
+        self._window_generation += 1
+        # 先认领已经精炼完的句子，再等同代次的在途精炼；后开窗口的句子不归本次。
+        sentences = [
+            text for gen, text in self._window_pending if gen == generation
+        ]
+        self._window_pending = [
+            (gen, text) for gen, text in self._window_pending if gen != generation
+        ]
+        if self._window_inflight:
+            await asyncio.gather(*list(self._window_inflight), return_exceptions=True)
+            sentences.extend(
+                text for gen, text in self._window_pending if gen == generation
+            )
+            self._window_pending = [
+                (gen, text) for gen, text in self._window_pending if gen != generation
+            ]
         for text in sentences:
-            self._dialogue_log.mark_question(text)
+            self._dialogue_log.mark_question(text, role=ROLE_INTERVIEWER)
         marked = "\n".join(sentences)
         if marked:
-            await self._publish(DialogueQuestionMarked(ts=now_ts(), text=marked))
+            await self._publish(
+                DialogueQuestionMarked(
+                    ts=now_ts(), role=ROLE_INTERVIEWER, text=marked,
+                    session_id=self._dialogue_log.session_id or "",
+                )
+            )
         log_event(
             "project_mode.question_window_closed",
             "截取窗口结束",
@@ -431,35 +523,21 @@ class ProjectModeController:
         return index
 
     # ------------------------------------------------------------------
-    # 一路的组装
+    # 一路的组装：预加载建引擎，启停时开流
     # ------------------------------------------------------------------
-    async def _open_role(
+    async def _open_stream(
         self, role: str, source: str, device: int | None
     ) -> _RoleStream | None:
-        """起一路：建引擎、加载模型、开采集流。
+        """用预加载好的引擎开一路采集流。
 
         :param role: 这一路的说话角色。
         :param source: 采集来源标签。
         :param device: 设备编号，麦克风是 None 时用后端默认输入设备。
         :returns: 识别流，这一路起不来时是 None（记日志后跳过）。
         """
-        engine = self._build_engine(role)
+        engine = self._engines.get(role)
         if engine is None:
             return None
-        try:
-            await engine.ensure_loaded()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log_event(
-                "project_mode.engine_load_failed",
-                f"「{role}」一路的 ASR 引擎加载失败，该路跳过：{exc}",
-                level="ERROR",
-                error=str(exc),
-                role=role,
-            )
-            return None
-
         capture = AudioCapture(
             self._backend,
             device=device,
@@ -580,14 +658,25 @@ class ProjectModeController:
                     ts=now_ts(), role=stream.role, text=stream.buffer
                 )
             )
-        sentence, rest = self._take_sentence(stream)
+        sentence = self._take_sentence(stream)
         if sentence is not None:
-            # 句文本与音频按字符比例切分：标点占字符不占音频，
-            # 边界是近似值，重识别不受分块影响，误差可接受
-            audio = self._take_sentence_audio(stream, len(sentence), len(stream.buffer))
-            await self._commit_sentence(stream, sentence, audio)
-            stream.buffer = rest
+            # 每次只取最早结束的一句；同一块可能含多句，余下继续切。
+            # 音频按字符比例切分，每句独立精炼。
+            total_chars = len(stream.buffer)
+            audio = self._take_sentence_audio(stream, len(sentence), total_chars)
+            stream.buffer = stream.buffer[len(sentence):]
             stream.sentence_blocks = 0
+            await self._commit_sentence(stream, sentence, audio)
+            # 同一块里可能已经出现多个完整句，继续逐句落库。
+            while stream.buffer:
+                total_chars = len(stream.buffer)
+                sentence = self._take_sentence(stream)
+                if sentence is None:
+                    break
+                audio = self._take_sentence_audio(stream, len(sentence), total_chars)
+                stream.buffer = stream.buffer[len(sentence):]
+                stream.sentence_blocks = 0
+                await self._commit_sentence(stream, sentence, audio)
             return
         # 时长窗口：当前句挂得太久就整句落库（块数 × 块长近似时长）
         elapsed_ms = stream.sentence_blocks * self._block_duration_ms
@@ -678,25 +767,17 @@ class ProjectModeController:
         stream.sentence_audio_samples = 0
         return wave
 
-    def _take_sentence(self, stream: _RoleStream) -> tuple[str | None, str]:
-        """按句末标点或字数上限从当前句缓冲里切出一个完整句。
-
-        :param stream: 这一路的识别流。
-        :returns: ``(完整句或 None, 剩余文本)``。标点在中间时，
-            标点及其之前的内容是一句，之后的内容留给下一句。
-        """
+    def _take_sentence(self, stream: _RoleStream) -> str | None:
+        """取出最早结束的一句；没有完整句时返回 None。"""
         buffer = stream.buffer
         if not buffer:
-            return None, ""
-        cut = -1
+            return None
         for index, char in enumerate(buffer):
             if char in self._sentence_punctuations:
-                cut = index
-        if cut >= 0:
-            return buffer[: cut + 1], buffer[cut + 1 :]
+                return buffer[: index + 1]
         if len(buffer) >= self._max_sentence_chars:
-            return buffer, ""
-        return None, ""
+            return buffer
+        return None
 
     async def _commit_sentence(
         self, stream: _RoleStream, sentence: str, audio: "np.ndarray | None" = None
@@ -717,10 +798,22 @@ class ProjectModeController:
         text = sentence.strip()
         if not text:
             return
-        text = await self._reidentify_sentence(stream.role, text, audio)
+        generation = self._window_generation
+        in_window = self._window_open and stream.role == ROLE_INTERVIEWER
+        # 只跟踪本次精炼任务，不能跟踪整个 pump（close 会永远等不到它结束）。
+        task = (
+            asyncio.create_task(self._reidentify_sentence(stream.role, text, audio))
+            if in_window else None
+        )
+        if task is not None:
+            self._window_inflight.add(task)
+            text = await task
+            self._window_inflight.discard(task)
+        else:
+            text = await self._reidentify_sentence(stream.role, text, audio)
         self._dialogue_log.append(stream.role, text)
-        if self._window_open and stream.role == ROLE_INTERVIEWER:
-            self._window_sentences.append(text)
+        if in_window:
+            self._window_pending.append((generation, text))
         await self._publish(
             DialogueSentence(ts=now_ts(), role=stream.role, text=text)
         )
@@ -826,11 +919,12 @@ class ProjectModeController:
             remainder = ""
         if remainder:
             stream.buffer += remainder
-        if stream.buffer.strip():
-            # 尾巴对应的音频是缓存里剩下的整段
-            audio = self._concat_sentence_audio(stream)
-            await self._commit_sentence(stream, stream.buffer, audio)
-            stream.buffer = ""
+        while stream.buffer:
+            total_chars = len(stream.buffer)
+            sentence = self._take_sentence(stream) or stream.buffer
+            audio = self._take_sentence_audio(stream, len(sentence), total_chars)
+            stream.buffer = stream.buffer[len(sentence):]
+            await self._commit_sentence(stream, sentence, audio)
 
     # ------------------------------------------------------------------
     # 事件

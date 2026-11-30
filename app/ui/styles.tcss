@@ -89,3 +89,46 @@
     padding: 0 1;
     color: $text-muted;
 }
+
+/* 项目模式底部按钮条：占输入框的位置，两者随模式切换显示 */
+#project-bar {
+    height: 3;
+    width: 100%;
+    border-top: solid $border;
+    padding: 0 1;
+    background: $surface;
+}
+#project-bar Button {
+    width: 1fr;
+    min-width: 12;
+    margin: 0 1 0 0;
+}
+
+/* 项目上下文视图：标题行加返回按钮，下面一块可滚动的只读文本区 */
+#project-context {
+    height: 1fr;
+    width: 100%;
+    padding: 0 1;
+}
+#project-context-heading {
+    height: 3;
+    width: 100%;
+}
+#project-context-title {
+    width: 1fr;
+    height: 3;
+    content-align: left middle;
+    text-style: bold;
+}
+#project-context-back {
+    align-horizontal: right;
+}
+#project-context-scroll {
+    height: 1fr;
+    width: 100%;
+}
+#project-transcript {
+    width: 100%;
+    height: auto;
+    padding: 0 1;
+}

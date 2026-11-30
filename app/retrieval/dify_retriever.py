@@ -255,6 +255,17 @@ class DifyRetriever(RetrievalProvider):
         )
         return results
 
+    async def warm(self) -> None:
+        """发一次轻量检索，保持连接、向量化与重排模型处于热状态。
+
+        只取一条片段，不计入 ``retrieval_latency``：保活请求不代表真实题目，
+        混进指标会拉低统计分布。失败时抛与 :meth:`retrieve` 相同的异常，
+        由调用方决定状态。
+        """
+        payload = self._build_payload("warmup")
+        payload[self._model_key]["top_k"] = 1
+        await self._post(payload)
+
     async def retrieve_outcome(self, query: str) -> RetrievalOutcome:
         """按查询检索，返回带降级状态的完整结果。
 

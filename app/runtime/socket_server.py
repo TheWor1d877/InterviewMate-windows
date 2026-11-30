@@ -57,6 +57,10 @@ _FIRE_AND_FORGET_ACTIONS = frozenset(
         "voice-stop",
         "screenshot",
         "project-mode-toggle",
+        "project-mic-toggle",
+        "project-send-question",
+        "context-view-toggle",
+        "context-clear",
     }
 )
 

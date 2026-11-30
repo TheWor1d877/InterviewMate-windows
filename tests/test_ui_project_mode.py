@@ -1,379 +1,346 @@
-"""项目模式 UI 层的测试。
+"""项目模式复用主界面的 UI 测试。
 
-覆盖双路临时转写、F10 上下文视图切换、状态栏模式与会话指示、
-快捷键提示栏随模式切换、F11 清空后的视图刷新。
+覆盖《3-文本输入与流式回答》终端界面一节的项目模式形态：
 
-测试全部用 Textual 的 ``run_test()`` 无头驱动，配置在文件内显式构造，
-不依赖开发者本地的 ``config/config.yaml``。
+- 项目模式隐藏输入框、在同一位置显示按钮条；
+- 点「查看上下文」在内容区显示上下文视图，点「返回」回到两栏；
+- 上下文视图只渲染模型上下文，不出现已确认日志与轮次；
+- 上下文视图在挂着待发送截图时先画尺寸与半块字符缩略图，图片被消费后消失；
+- F10 开始/结束本题不影响上下文视图；
+- 按钮把动作接到装配层给的回调上。
+
+测试用 Textual 的 ``run_test()`` 无头驱动，配置在文件内显式构造。
 """
 
 from __future__ import annotations
 
-import pytest
+import base64
+from io import BytesIO
+from typing import Any
 
-from app.core.event_bus import Event, EventBus
+from PIL import Image
+from textual.widgets import Button
+
+from app.inputs.project_controller import ProjectCoreAdapter, ProjectModeController
 from app.ui.app import InterviewMateApp
-from app.ui.panels.context_view import ContextView
-from app.ui.panels.dialogue_temp import DialogueTempPanel
-from app.ui.panels.hotkey_bar import HotkeyBar
-from app.ui.panels.question_header import QuestionHeader
-from app.ui.panels.voice_text import VoiceTextPanel
-from app.ui.status_bar import StatusBar
-from tests.test_ui_skeleton import make_config
+from app.ui.panels.input_panel import QuestionInputPanel
+from app.ui.panels.project_mode import (
+    ProjectActionBar,
+    ProjectContextView,
+    ProjectTranscriptPanel,
+)
+from tests.test_ui_skeleton import NARROW_WIDTH, WIDE_WIDTH, make_config
 
 
-# 宽终端的宽度
-WIDE_WIDTH = 120
+def _png_data_url(width: int, height: int) -> str:
+    """现生成一张左深右浅的 PNG，转成 data URL 供缩略图用。"""
+    image = Image.new("RGB", (width, height), (10, 20, 30))
+    image.paste((200, 150, 40), (width // 2, 0, width, height))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-class _DialoguePartial(Event):
-    """测试用的双路转写临时事件，字段与引擎层契约一致。"""
-
-    type: str = "dialogue.partial"
-    role: str = "我"
-    text: str = ""
+async def _settle(pilot: Any) -> None:
+    """让事件总线的快照发布与后台动作跑完，不引入固定等待。"""
+    for _ in range(3):
+        await pilot.pause()
 
 
-class _DialogueSentence(Event):
-    """测试用的双路转写定稿事件。"""
-
-    type: str = "dialogue.sentence"
-    role: str = "面试官"
-    text: str = ""
+async def _enter_project_mode(app: InterviewMateApp, pilot: Any) -> None:
+    """进入项目模式并等界面刷到新形态。"""
+    app.project.toggle_project_mode()
+    await _settle(pilot)
 
 
-# ----------------------------------------------------------------------
-# 双路临时转写区
-# ----------------------------------------------------------------------
-async def test_dialogue_panel_hidden_by_default() -> None:
-    """没有内容且不在项目模式时整块隐藏。"""
+async def test_project_mode_shows_action_bar_and_hides_input() -> None:
+    """项目模式隐藏输入框、显示两个按钮，退出后还原。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        assert panel.display is False
-        assert panel.entries == []
+        await _settle(pilot)
+        assert app.query_one(QuestionInputPanel).display is True
+        assert app.query_one(ProjectActionBar).display is False
+
+        await _enter_project_mode(app, pilot)
+        assert app.query_one(QuestionInputPanel).display is False
+        assert app.query_one(ProjectActionBar).display is True
+        labels = [
+            str(button.label)
+            for button in app.query_one(ProjectActionBar).query(Button)
+        ]
+        assert labels == ["清空上下文", "查看上下文"]
+        assert [button.id for button in app.query_one(ProjectActionBar).query(Button)] == [
+            "project-clear-context",
+            "project-context-toggle",
+        ]
+        # 临时转写只有状态栏下方那一处，项目模式不新增第二处
+        assert app.query_one("#status-bar").query_one("#voice-text") is not None
+
+        app.project.toggle_project_mode()
+        await _settle(pilot)
+        assert app.query_one(QuestionInputPanel).display is True
+        assert app.query_one(ProjectActionBar).display is False
 
 
-async def test_dialogue_panel_shows_two_roles_in_lines() -> None:
-    """两路转写按角色分行显示，临时行带省略标记。"""
+async def test_context_view_replaces_content_columns() -> None:
+    """点「查看当前上下文」显示上下文视图，点「返回」回到两栏。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        panel.set_active(True)
-        panel.show_partial("我", "这个项目用了")
-        await pilot.pause()
-        assert panel.display is True
-        plain = panel.render().plain
-        assert "[我] 这个项目用了…" in plain
-        panel.show_sentence("面试官", "介绍一下架构")
-        await pilot.pause()
-        plain = panel.render().plain
-        assert "[面试官] 介绍一下架构" in plain
-        assert "…" not in plain.splitlines()[-1]
+        await _enter_project_mode(app, pilot)
+        assert app.query_one("#content-columns").display is True
+        assert app.query_one(ProjectContextView).display is False
+
+        await pilot.click("#project-context-toggle")
+        await _settle(pilot)
+        assert app.project.context_view is True
+        assert app.query_one("#content-columns").display is False
+        assert app.query_one(ProjectContextView).display is True
+        heading = app.query_one("#project-context-heading")
+        assert [button.id for button in heading.query(Button)] == ["project-context-back"]
+
+        await pilot.click("#project-context-back")
+        await _settle(pilot)
+        assert app.project.context_view is False
+        assert app.query_one("#content-columns").display is True
+        assert app.query_one(ProjectContextView).display is False
 
 
-async def test_partial_updates_the_same_role_line() -> None:
-    """同一路的临时文字来了就替换该路最新一行，不追加。"""
+async def test_context_view_renders_model_context_only() -> None:
+    """上下文视图只显示模型上下文，不出现轮次与已确认日志。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        panel.set_active(True)
-        panel.show_partial("我", "这个项目")
-        panel.show_partial("我", "这个项目用了")
-        await pilot.pause()
-        assert panel.entries == [("我", "这个项目用了", True)]
-        plain = panel.render().plain
-        assert "这个项目用了" in plain
-        assert "这个项目…" not in plain
-
-
-async def test_sentence_settles_the_partial_line() -> None:
-    """定稿句来了就把同一路的临时行就地落定。"""
-    app = InterviewMateApp(config=make_config())
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        panel.set_active(True)
-        panel.show_partial("我", "这个项目用了")
-        panel.show_sentence("我", "这个项目用了 Redis")
-        await pilot.pause()
-        assert panel.entries == [("我", "这个项目用了 Redis", False)]
-        assert "…" not in panel.render().plain
-
-
-async def test_dialogue_panel_keeps_recent_lines_only() -> None:
-    """临时区只保留最近几行，超出从最旧丢弃。"""
-    app = InterviewMateApp(config=make_config())
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        panel.set_active(True)
-        for index in range(5):
-            panel.show_sentence("面试官", f"第{index}句")
-        await pilot.pause()
-        entries = panel.entries
-        assert len(entries) <= 3
-        assert "第0句" not in panel.render().plain
-        assert "第4句" in panel.render().plain
-
-
-async def test_project_mode_controls_the_dialogue_panel() -> None:
-    """进入项目模式后有内容就显示，退出后隐藏且数据清掉。"""
-    app = InterviewMateApp(config=make_config())
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        app.show_dialogue_partial("我", "识别中的话")
-        await pilot.pause()
-        # 不在项目模式，有内容也不显示
-        assert panel.display is False
-        app.set_project_mode(True, session_id="sess-1")
-        await pilot.pause()
-        assert panel.display is True
-        app.set_project_mode(False)
-        await pilot.pause()
-        assert panel.display is False
-        assert panel.entries == []
-
-
-async def test_project_mode_clears_the_voice_text_row() -> None:
-    """进入项目模式时普通模式的单路语音行让位清空。"""
-    app = InterviewMateApp(config=make_config())
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.show_voice_text("普通模式的语音行")
-        await pilot.pause()
-        app.set_project_mode(True)
-        await pilot.pause()
-        voice = app.query_one(VoiceTextPanel)
-        assert voice.display is False
-        assert voice.text == ""
-
-
-# ----------------------------------------------------------------------
-# 事件总线链路
-# ----------------------------------------------------------------------
-async def test_dialogue_partial_event_updates_the_panel() -> None:
-    """事件总线上的 dialogue.partial 事件写进双路临时区。"""
-    bus = EventBus()
-    app = InterviewMateApp(config=make_config(), bus=bus)
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.set_project_mode(True)
-        await bus.publish(_DialoguePartial(ts=0.0, role="我", text="正在说的话"))
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        assert panel.entries == [("我", "正在说的话", True)]
-
-
-async def test_dialogue_sentence_event_updates_the_panel() -> None:
-    """事件总线上的 dialogue.sentence 事件写进双路临时区。"""
-    bus = EventBus()
-    app = InterviewMateApp(config=make_config(), bus=bus)
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.set_project_mode(True)
-        await bus.publish(_DialogueSentence(ts=0.0, role="面试官", text="已定稿的句子"))
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        assert panel.entries == [("面试官", "已定稿的句子", False)]
-
-
-# ----------------------------------------------------------------------
-# F10 上下文视图
-# ----------------------------------------------------------------------
-async def test_context_view_toggles_with_the_action() -> None:
-    """action_toggle_context_view 开关上下文视图，右栏回答视图跟着让位。"""
-    app = InterviewMateApp(config=make_config())
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        view = app.query_one(ContextView)
-        assert view.display is False
-        app.action_toggle_context_view()
-        await pilot.pause()
-        assert app.context_view_open is True
-        assert view.display is True
-        # 回答视图让位
-        assert app.query_one("#answer-scroll").display is False
-        app.action_toggle_context_view()
-        await pilot.pause()
-        assert app.context_view_open is False
-        assert view.display is False
-        assert app.query_one("#answer-scroll").display is True
-
-
-async def test_context_view_shows_the_provider_text() -> None:
-    """打开视图时现取一次注入的日志全文。"""
-    app = InterviewMateApp(config=make_config())
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.attach_text_provider(
-            lambda: "[我] 你好\n[面试官] 请介绍你的项目"
+        app.project.set_adapter(
+            ProjectCoreAdapter(context_text=lambda: "项目上下文内容")
         )
-        app.action_toggle_context_view()
-        await pilot.pause()
-        view = app.query_one(ContextView)
-        plain = view.plain_text()
-        assert "[我] 你好" in plain
-        assert "[面试官] 请介绍你的项目" in plain
+        app.project.commit_transcript("question", "什么是闭包？")
+        app.project.show_partial("answer", "临时回答")
+        await _enter_project_mode(app, pilot)
+        app.project.toggle_context_view()
+        await _settle(pilot)
+
+        plain = app.query_one(ProjectTranscriptPanel).render().plain
+        assert "项目上下文内容" in plain
+        assert "已确认日志" not in plain
+        assert "第 1 轮" not in plain
+        assert "什么是闭包？" not in plain
+        assert "临时回答" not in plain
 
 
-async def test_context_view_rereads_on_reopen() -> None:
-    """关掉再打开会重新取日志，显示的是最新内容。"""
-    app = InterviewMateApp(config=make_config())
-    log = ["[我] 第一句"]
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.attach_text_provider(lambda: "\n".join(log))
-        app.action_toggle_context_view()
-        await pilot.pause()
-        log.append("[面试官] 第二句")
-        app.action_toggle_context_view()
-        await pilot.pause()
-        app.action_toggle_context_view()
-        await pilot.pause()
-        assert "[面试官] 第二句" in app.query_one(ContextView).plain_text()
-
-
-async def test_context_view_without_provider_does_not_crash() -> None:
-    """数据源没注入时打开视图显示提示，界面不崩。"""
+async def test_context_view_shows_placeholder_without_context() -> None:
+    """没有上下文时只给一句占位。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.action_toggle_context_view()
-        await pilot.pause()
-        assert app.is_running
-        assert "上下文数据源未接入" in app.query_one(ContextView).plain_text()
+        await _enter_project_mode(app, pilot)
+        app.project.toggle_context_view()
+        await _settle(pilot)
+
+        plain = app.query_one(ProjectTranscriptPanel).render().plain
+        assert plain == "暂无项目上下文"
 
 
-async def test_opening_context_view_hides_the_question_header() -> None:
-    """右栏顶部的问题在上下文视图打开时让位，关闭时有题目就回来。"""
+async def test_context_view_shows_pending_screenshot_thumbnail() -> None:
+    """挂着待发送截图时顶部给尺寸行与 40 列半块字符缩略图，其后才是上下文。
+
+    用例跑在 80 字宽窗口里，顺带证明 40 列缩略图在窄窗口也放得下。
+    """
+    app = InterviewMateApp(config=make_config())
+    async with app.run_test(size=(NARROW_WIDTH, 30)) as pilot:
+        app.project.set_adapter(
+            ProjectCoreAdapter(context_text=lambda: "项目上下文内容")
+        )
+        await _enter_project_mode(app, pilot)
+        app.project.toggle_context_view()
+        await _settle(pilot)
+        app.project.set_pending_image(_png_data_url(80, 40))
+        await _settle(pilot)
+
+        panel = app.query_one(ProjectTranscriptPanel)
+        rendered = panel.render()
+        plain = rendered.plain
+
+        assert "待发送截图" in plain
+        assert "80×40" in plain
+        assert "PNG" in plain
+        assert "▀" in plain
+        assert "项目上下文内容" in plain
+        # 缩略图在上下文文本上方，中间空一行
+        assert plain.index("▀") < plain.index("项目上下文内容")
+        assert "\n\n项目上下文内容" in plain
+        # 固定 40 列，80×40 的图按比例是 10 个字符行
+        rows = [line for line in plain.splitlines() if "▀" in line]
+        assert len(rows) == 10
+        assert all(line.count("▀") == 40 for line in rows)
+        # 80 字宽窗口里能放下 40 列，不折行
+        assert panel.content_size.width >= 40
+        # 每格用 fg on bg 的两色样式，颜色来自图片像素
+        assert any("#" in span.style for span in rendered.spans)
+
+
+async def test_context_view_drops_thumbnail_after_image_cleared() -> None:
+    """图片被消费后区块消失，只剩上下文文本。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.show_question("什么是 RAII")
-        await pilot.pause()
-        header = app.query_one(QuestionHeader)
-        assert header.display is True
-        app.action_toggle_context_view()
-        await pilot.pause()
-        assert header.display is False
-        app.action_toggle_context_view()
-        await pilot.pause()
-        assert header.display is True
+        app.project.set_adapter(
+            ProjectCoreAdapter(context_text=lambda: "项目上下文内容")
+        )
+        await _enter_project_mode(app, pilot)
+        app.project.toggle_context_view()
+        app.project.set_pending_image(_png_data_url(80, 40))
+        await _settle(pilot)
+        assert "待发送截图" in app.query_one(ProjectTranscriptPanel).render().plain
+
+        app.project.clear_pending_image()
+        await _settle(pilot)
+
+        plain = app.query_one(ProjectTranscriptPanel).render().plain
+        assert "待发送截图" not in plain
+        assert "▀" not in plain
+        assert plain == "项目上下文内容"
 
 
-# ----------------------------------------------------------------------
-# 状态栏模式与会话指示
-# ----------------------------------------------------------------------
-async def test_status_bar_shows_mode_and_session() -> None:
-    """项目模式开启后状态栏显示 MODE=项目 与会话 ID。"""
+async def test_pending_screenshot_falls_back_when_image_broken() -> None:
+    """图片解不出来时降级成一行提示，上下文照常显示。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        bar = app.query_one(StatusBar)
-        text = bar.render()
-        assert "MODE=普通" in text
-        assert "SESSION=-" in text
-        app.set_project_mode(True, session_id="sess-42")
-        await pilot.pause()
-        text = bar.render()
-        assert "MODE=project" not in text
-        assert "MODE=项目" in text
-        assert "SESSION=sess-42" in text
+        app.project.set_adapter(
+            ProjectCoreAdapter(context_text=lambda: "项目上下文内容")
+        )
+        await _enter_project_mode(app, pilot)
+        app.project.toggle_context_view()
+        app.project.set_pending_image("data:image/png;base64,bm90LWFuLWltYWdl")
+        await _settle(pilot)
+
+        plain = app.query_one(ProjectTranscriptPanel).render().plain
+        assert "[截图] 已挂到待发送项" in plain
+        assert "▀" not in plain
+        assert "项目上下文内容" in plain
 
 
-async def test_leaving_project_mode_restores_status_bar() -> None:
-    """退出项目模式后状态栏回到普通模式，会话 ID 不再显示。"""
+def test_pending_image_travels_in_snapshot() -> None:
+    """控制器把待发送截图带进快照，清掉后回到空串。"""
+    controller = ProjectModeController()
+    assert controller.snapshot().pending_image == ""
+
+    controller.set_pending_image("data:image/png;base64,AAAA")
+    assert controller.snapshot().pending_image == "data:image/png;base64,AAAA"
+
+    controller.clear_pending_image()
+    assert controller.snapshot().pending_image == ""
+
+
+async def test_mic_toggle_keeps_context_view() -> None:
+    """F10 开始/结束本题不碰上下文视图。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.set_project_mode(True, session_id="sess-42")
-        await pilot.pause()
-        app.set_project_mode(False)
-        await pilot.pause()
-        text = app.query_one(StatusBar).render()
-        assert "MODE=普通" in text
-        assert "SESSION=-" in text
-        assert app.project_mode is False
+        await _enter_project_mode(app, pilot)
+        await pilot.click("#project-context-toggle")
+        await _settle(pilot)
+        assert app.project.context_view is True
+
+        app.action_project_mic_toggle()
+        await _settle(pilot)
+
+        assert app.project.context_view is True
+        assert app.query_one(ProjectContextView).display is True
 
 
-async def test_status_bar_rejects_unknown_mode() -> None:
-    """状态栏的模式字段只认 normal / project，非法取值抛 ValueError。"""
+async def test_project_mode_button_path_ignores_global_ownership() -> None:
+    """按钮路径不受全局热键短路，Textual F9 路径仍被短路。"""
+    app = InterviewMateApp(config=make_config())
+    calls: list[str] = []
+
+    async def toggle_mode() -> dict[str, Any]:
+        calls.append("toggle")
+        return app.project.toggle_project_mode()
+
+    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
+        app.attach_project_actions(
+            toggle_mode,
+            lambda: None,
+            lambda: None,
+        )
+        await _enter_project_mode(app, pilot)
+        app.mark_global_hotkeys_active()
+        app.action_project_mode_toggle()
+        await _settle(pilot)
+        assert calls == []
+        app.action_project_mode_toggle(check_global=False)
+        await _settle(pilot)
+
+    assert calls == ["toggle"]
+    assert app.project.project_mode is False
+
+
+async def test_clear_context_button_clears_entries_and_context() -> None:
+    """点「清空上下文」把转写、临时转写与上下文一起清掉。"""
+    app = InterviewMateApp(config=make_config())
+    calls: list[str] = []
+    original_clear = app.project.clear_all
+
+    async def clear_all() -> dict[str, Any]:
+        calls.append("clear-all")
+        return await original_clear()
+
+    app.project.clear_all = clear_all
+    context = {"text": "项目上下文内容"}
+
+    async def clear_context() -> dict[str, Any]:
+        context["text"] = ""
+        return {"result": "ok"}
+
+    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
+        await _enter_project_mode(app, pilot)
+        app.project.set_adapter(
+            ProjectCoreAdapter(
+                context_text=lambda: context["text"],
+                clear_context=clear_context,
+            )
+        )
+        app.project.commit_transcript("question", "这一题的问题")
+        app.project.show_partial("answer", "临时回答")
+        await _settle(pilot)
+
+        await pilot.click("#project-clear-context")
+        await _settle(pilot)
+
+        assert calls == ["clear-all"]
+        snapshot = app.project.snapshot()
+        assert snapshot.entries == []
+        assert snapshot.partials == {"question": "", "answer": ""}
+        assert snapshot.context == ""
+
+
+async def test_voice_line_follows_partial_and_clears() -> None:
+    """临时转写只落在状态栏下方一行：有临时结果时显示，清空上下文后一起清掉。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        bar = app.query_one(StatusBar)
-        with pytest.raises(ValueError) as excinfo:
-            bar.set_mode("coding")
-        assert "mode" in str(excinfo.value)
+        await _enter_project_mode(app, pilot)
+        panel = app.query_one("#status-bar").query_one("#voice-text")
+
+        app.project.show_partial("question", "面试官正在说")
+        await _settle(pilot)
+        assert panel.display is True
+        assert panel.text == "面试官正在说"
+
+        await app.project.clear_all()
+        await _settle(pilot)
+        assert panel.display is False
+        assert panel.text == ""
 
 
-# ----------------------------------------------------------------------
-# 快捷键提示栏随模式切换
-# ----------------------------------------------------------------------
-async def test_hotkey_bar_switches_with_project_mode() -> None:
-    """进入项目模式提示栏换成项目模式键位，退出后恢复配置键位。"""
+async def test_screenshot_in_project_mode_delegates_to_main_state() -> None:
+    """项目模式下的 F7 交给主进程统一入口，界面不在这里直接提交截图。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        bar = app.query_one(HotkeyBar)
-        normal_text = bar.query_one("#hotkey-main").render()
-        assert "Ctrl+N 新问题" in normal_text
-        assert "F8 标记问题并提交" not in normal_text
+        await _enter_project_mode(app, pilot)
+        calls: list[str] = []
 
-        app.set_project_mode(True)
-        await pilot.pause()
-        assert bar.mode == "project"
-        project_text = bar.query_one("#hotkey-main").render()
-        assert "F7 截图" in project_text
-        assert "F8 标记问题并提交" in project_text
-        assert "F9 退出项目模式" in project_text
-        assert "F10 上下文" in project_text
-        assert "F11 重开一轮" in project_text
+        async def screenshot() -> None:
+            calls.append("screenshot")
 
-        app.set_project_mode(False)
-        await pilot.pause()
-        assert bar.mode == "normal"
-        assert "Ctrl+N 新问题" in bar.query_one("#hotkey-main").render()
-
-
-# ----------------------------------------------------------------------
-# F11 清空后的视图刷新
-# ----------------------------------------------------------------------
-async def test_clear_dialogue_clears_the_panel_and_refreshes_the_view() -> None:
-    """clear_dialogue 清掉双路临时区；上下文视图开着时重新取日志。"""
-    app = InterviewMateApp(config=make_config())
-    log = ["[我] 旧的一轮"]
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.set_project_mode(True)
-        app.show_dialogue_sentence("我", "旧的一轮")
-        await pilot.pause()
-        app.attach_text_provider(lambda: "\n".join(log))
-        app.action_toggle_context_view()
-        await pilot.pause()
-        # 集成层清完引擎数据后调界面刷新
-        log.clear()
-        app.clear_dialogue()
-        await pilot.pause()
-        panel = app.query_one(DialogueTempPanel)
-        assert panel.entries == []
-        assert "暂无对话记录" in app.query_one(ContextView).plain_text()
-
-
-async def test_clear_dialogue_when_view_closed_keeps_it_closed() -> None:
-    """上下文视图没开时 clear_dialogue 只清临时区，不开视图。"""
-    app = InterviewMateApp(config=make_config())
-    async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        await pilot.pause()
-        app.set_project_mode(True)
-        app.show_dialogue_partial("我", "识别中")
-        await pilot.pause()
-        app.clear_dialogue()
-        await pilot.pause()
-        assert app.query_one(DialogueTempPanel).entries == []
-        assert app.context_view_open is False
+        app.attach_project_actions(
+            lambda: None, lambda: None, lambda: None, screenshot
+        )
+        app.action_screenshot()
+        await _settle(pilot)
+        assert calls == ["screenshot"]

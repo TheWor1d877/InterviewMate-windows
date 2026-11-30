@@ -144,6 +144,41 @@ class ScreenshotManager:
     async def _capture_and_submit(self) -> bool:
         """采集并提交的实际流程，由 :meth:`capture_and_submit` 包一层收尾。"""
         await self._publish_hint(SCREENSHOT_HINT)
+        data_url = await self._capture_data_url()
+        if data_url is None:
+            return False
+        try:
+            # 文字由 QuestionManager 取会话保留的语音文字，这里只交图
+            await self._manager.submit_text("", image_data_url=data_url)
+        except Exception as exc:
+            await self._fail("截图提交失败", exc)
+            return False
+
+        await self._publish_hint("")
+        return True
+
+    async def capture_image(self) -> str | None:
+        """只采集一张图并返回 data URL，供项目模式挂到待发送项用。
+
+        与 :meth:`capture_and_submit` 的区别是不提交请求、不碰输入路由器的
+        ``screenshot_started`` 与 ``screenshot_finished``：项目模式按 F7 只把图
+        挂起来，由 F11 连同最后一句一起提交。
+        采集期间同样写「截图中」提示位，成败都只由调用方接着写后续提示，
+        成功时这里不清提示位。
+
+        :returns: 处理后的 data URL；任何一步失败返回 None，原因见状态栏提示位。
+        """
+        await self._publish_hint(SCREENSHOT_HINT)
+        return await self._capture_data_url()
+
+    async def _capture_data_url(self) -> str | None:
+        """采集、处理并编码成 data URL，不提交。
+
+        失败路径（采集超时、后端异常、处理异常）都转成 ``E_SCREENSHOT`` 提示，
+        异常不往调用方抛；采集耗时不论成败都落一条 ``capture_latency``。
+
+        :returns: 处理后的 data URL；失败返回 None。
+        """
         timer = timed(
             CAPTURE_LATENCY_METRIC,
             source=self.backend_name,
@@ -167,32 +202,21 @@ class ScreenshotManager:
                 "截图失败", ScreenshotError(f"截图接口超时（{timeout:g} 秒）")
             )
             self._log_capture_latency(timer.elapsed_ms, failed=True, error="截图接口超时")
-            return False
+            return None
         except Exception as exc:
             # 采集失败也算一次真实采集耗时，同样落库
             await self._fail("截图失败", exc)
             self._log_capture_latency(timer.elapsed_ms, failed=True, error=_first_line(exc))
-            return False
+            return None
         self._log_capture_latency(timer.elapsed_ms, failed=False)
-
 
         try:
             processed = self._processor.process(screenshot.data)
-            data_url = self._processor.to_data_url(processed)
+            return self._processor.to_data_url(processed)
         except Exception as exc:
             # 图片处理失败归到 E_SCREENSHOT
             await self._fail("截图失败", exc)
-            return False
-
-        try:
-            # 文字由 QuestionManager 取会话保留的语音文字，这里只交图
-            await self._manager.submit_text("", image_data_url=data_url)
-        except Exception as exc:
-            await self._fail("截图提交失败", exc)
-            return False
-
-        await self._publish_hint("")
-        return True
+            return None
 
     def _log_capture_latency(
         self, elapsed_ms: float, *, failed: bool, error: str = ""

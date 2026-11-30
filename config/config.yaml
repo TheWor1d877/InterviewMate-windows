@@ -17,6 +17,9 @@ hotkeys:
   # 截图键是 F7：AHK 脚本（scripts/windows/hotkeys.ahk）的 F7 发 screenshot，
   # 界面与备用全局监听按同一键位绑定；项目模式下它保持截图语义。
   screenshot: F7
+  project_mode: F9
+  project_mic: F10
+  project_send: F11
   new_question: ctrl+n
   cancel: escape
   reanalyze: F10
@@ -72,6 +75,13 @@ model:
   connect_timeout: 5
   read_timeout: 60
   max_retries: 1
+
+classifier:
+  # 留空则复用 model 的主回答模型；可单独配置免费 GLM 等 OpenAI 兼容小模型
+  base_url: ""
+  name: ""
+  api_key: ""
+  timeout: 2.5
 
 rag:
   enabled: true

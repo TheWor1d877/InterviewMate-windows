@@ -5,13 +5,15 @@
 - :class:`~app.inputs.global_hotkeys.HotkeyListener` 的去重语义：按下两次只触发
   一次 ``on_press``，松开触发一次 ``on_release``，没按过直接松开不触发，
   ``stop()`` 之后到达的按键一律丢弃；
+- 同一次物理按键被多个 event 节点上报时的短时间窗去重：窗口内第二次按下只记
+  一条 DEBUG 日志，窗口外的按下照常触发；
 - 提供者不可用、启动抛异常时 ``start()`` 返回 False 且不向外抛；
 - Windows 平台门面用 :class:`~app.platform.windows.hotkeys.AhkHotkeyProvider`；
-- AutoHotkey v2 脚本：存在、带 v2 声明、五个热键全局无条件注册，
+- AutoHotkey v2 脚本：存在、带 v2 声明、六个热键全局无条件注册，
   F8 按下发 ``hotkey voice-start``、松开发 ``hotkey voice-stop``，
   F7 发 ``hotkey screenshot``，F9/F10/F11 分别发 ``hotkey
-  project-mode-toggle``、``hotkey context-view-toggle``、
-  ``hotkey context-clear``，且脚本里不写死本机绝对路径；
+  project-mode-toggle``、``hotkey project-mic-toggle``、
+  ``hotkey project-send-question``，且脚本里不写死本机绝对路径；
 - AHK 调用的 CLI 链路：``hotkey voice-start|voice-stop|screenshot`` 按动作
   发到 socket，socket 侧用假实现，不连真实主进程。
 """
@@ -19,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +29,7 @@ from typing import Any
 import pytest
 
 import app.cli
+import app.inputs.global_hotkeys as global_hotkeys
 from app.cli import main as cli_main
 from app.inputs.global_hotkeys import (
     HotkeyHandlers,
@@ -73,6 +77,17 @@ class _FakeProvider:
     def stop(self) -> None:
         self.stop_calls += 1
         self.emit = None
+
+
+class _FakeClock:
+    """可手动推进的单调时钟，替换模块里的 ``time``，测试里不真 sleep。"""
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        """返回当前假时刻。"""
+        return self.now
 
 
 async def _wait_until(predicate: Callable[[], bool], timeout: float = 1.0) -> None:
@@ -147,6 +162,133 @@ async def test_release_without_press_is_dropped() -> None:
     assert releases == []
 
     listener.stop()
+
+
+async def test_duplicate_press_within_window_triggers_on_press_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """两个设备节点先后上报同一次按键，窗口内只触发一次 on_press。"""
+    clock = _FakeClock()
+    monkeypatch.setattr(global_hotkeys, "time", clock)
+    provider = _FakeProvider()
+    presses: list[str] = []
+    releases: list[str] = []
+    listener = HotkeyListener(
+        provider,
+        {
+            "f9": HotkeyHandlers(
+                on_press=lambda: presses.append("f9"),
+                on_release=lambda: releases.append("f9"),
+            )
+        },
+    )
+
+    logger = logging.getLogger("interviewmate")
+    old_level = logger.level
+    logger.setLevel(logging.DEBUG)
+    records: list[logging.LogRecord] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Handler()
+    logger.addHandler(handler)
+    try:
+        assert listener.start() is True
+
+        provider.emit("f9", True)  # 节点 A 的按下
+        await _wait_until(lambda: presses == ["f9"])
+        provider.emit("f9", False)  # 节点 A 的松开，清掉按住集合
+        await _wait_until(lambda: releases == ["f9"])
+
+        # 同一把键盘的另一个节点晚几毫秒才上报这次按键
+        clock.now += 0.005
+        provider.emit("f9", True)  # 节点 B 的按下，落在窗口内
+        await asyncio.sleep(0.02)
+        assert presses == ["f9"]
+
+        events = [getattr(record, "event", "") for record in records]
+        assert "input.hotkey.duplicate_press" in events
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        listener.stop()
+
+
+async def test_press_after_window_triggers_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """窗口之外的第二次按下照常触发 on_press。"""
+    clock = _FakeClock()
+    monkeypatch.setattr(global_hotkeys, "time", clock)
+    provider = _FakeProvider()
+    presses: list[str] = []
+    releases: list[str] = []
+    listener = HotkeyListener(
+        provider,
+        {
+            "f9": HotkeyHandlers(
+                on_press=lambda: presses.append("f9"),
+                on_release=lambda: releases.append("f9"),
+            )
+        },
+    )
+    assert listener.start() is True
+    try:
+        provider.emit("f9", True)
+        await _wait_until(lambda: presses == ["f9"])
+
+        clock.now += global_hotkeys.DUPLICATE_PRESS_WINDOW + 0.01
+        provider.emit("f9", False)
+        await _wait_until(lambda: releases == ["f9"])
+
+        provider.emit("f9", True)
+        await _wait_until(lambda: presses == ["f9", "f9"])
+    finally:
+        listener.stop()
+
+
+async def test_release_after_duplicate_press_clears_held_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """窗口内的重复按下被丢掉之后，松开仍清掉按住状态，下一次按下能触发。"""
+    clock = _FakeClock()
+    monkeypatch.setattr(global_hotkeys, "time", clock)
+    provider = _FakeProvider()
+    presses: list[str] = []
+    releases: list[str] = []
+    listener = HotkeyListener(
+        provider,
+        {
+            "f9": HotkeyHandlers(
+                on_press=lambda: presses.append("f9"),
+                on_release=lambda: releases.append("f9"),
+            )
+        },
+    )
+    assert listener.start() is True
+    try:
+        provider.emit("f9", True)  # 节点 A 的按下
+        await _wait_until(lambda: presses == ["f9"])
+        provider.emit("f9", False)  # 节点 A 的松开
+        await _wait_until(lambda: releases == ["f9"])
+
+        clock.now += 0.01
+        provider.emit("f9", True)  # 节点 B 的按下，窗口内丢掉，不记按住
+        await asyncio.sleep(0.02)
+        assert presses == ["f9"]
+
+        provider.emit("f9", False)  # 节点 B 的松开，没按过，丢掉
+        await asyncio.sleep(0.02)
+        assert releases == ["f9"]
+
+        clock.now += 0.2
+        provider.emit("f9", True)  # 用户下一次有意按下
+        await _wait_until(lambda: presses == ["f9", "f9"])
+        assert releases == ["f9"]
+    finally:
+        listener.stop()
 
 
 async def test_emit_after_stop_is_dropped() -> None:
@@ -326,7 +468,7 @@ def test_ahk_script_exists_and_declares_v2() -> None:
 
 
 def test_ahk_script_registers_hotkeys_globally() -> None:
-    """五个热键全局无条件注册，F8 是按下开始、松开停止的按住语义。
+    """六个热键全局无条件注册，F8 是按下开始、松开停止的按住语义。
 
     AHK 可用时界面会短路自己的截图绑定（F8/F9/F10/F11 不在界面绑定），
     所以脚本不能在前台排除终端，否则「界面短路 + AHK 不接管」会变成
@@ -342,11 +484,14 @@ def test_ahk_script_registers_hotkeys_globally() -> None:
     # F8 松开：独立的 up 热键发 voice-stop
     assert "F8 up::" in text
     assert 'RunHotkey("voice-stop")' in text
-    # F7 截图；F9/F10/F11 分别是项目模式开关、上下文视图切换、清空上下文
+    # F7 截图；F9 进出项目模式、F10 启停采集、F11 发送最后一句
     assert 'F7::RunHotkey("screenshot")' in text
     assert 'F9::RunHotkey("project-mode-toggle")' in text
-    assert 'F10::RunHotkey("context-view-toggle")' in text
-    assert 'F11::RunHotkey("context-clear")' in text
+    assert 'F10::RunHotkey("project-mic-toggle")' in text
+    assert 'F11::RunHotkey("project-send-question")' in text
+    # 上下文视图不再占热键，改由界面按钮进入
+    assert "context-view-toggle" not in text
+    assert "context-clear" not in text
 
 
 def test_ahk_script_calls_cli_hotkey_actions() -> None:
@@ -358,8 +503,8 @@ def test_ahk_script_calls_cli_hotkey_actions() -> None:
         "voice-stop",
         "screenshot",
         "project-mode-toggle",
-        "context-view-toggle",
-        "context-clear",
+        "project-mic-toggle",
+        "project-send-question",
     ):
         assert f'"{action}"' in text
 
@@ -385,6 +530,8 @@ def test_ahk_script_has_no_machine_specific_paths() -> None:
         ("voice-stop", "voice-stop"),
         ("screenshot", "screenshot"),
         ("project-mode-toggle", "project-mode-toggle"),
+        ("project-mic-toggle", "project-mic-toggle"),
+        ("project-send-question", "project-send-question"),
         ("context-view-toggle", "context-view-toggle"),
         ("context-clear", "context-clear"),
     ],

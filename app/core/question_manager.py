@@ -14,6 +14,12 @@
 带截图的请求也在这一层组织：文字与图片合成一条消息一次发出，
 语音文字与截图的合并发生在这里，见《4-截图输入与多模态》与语音合并一节。
 
+题型判定分三条路：纯文本题交给分类模型判 conceptual、coding、project 三标签；
+项目模式不请求分类模型，直接用本地规则结果并由检索策略强制检索；
+截图题不请求分类模型，固定按代码题处理且不检索。
+只有 ``project_scope`` 为 ``mixed`` 或 ``full`` 的题会检索，
+见《3-文本输入与流式回答》题型判定一节。
+
 本模块不实现模型客户端、事件模型与解析器，它们由外部注入：
 客户端走 :class:`LLMClient`，解析器按请求新建（``parser_factory``），
 事件分发走 :class:`EventSink`，提示词由 ``build_messages`` 与
@@ -159,6 +165,25 @@ _FRAMEWORK_EVENT_TYPE: str = "framework"
 # 内容单元的事件类型：普通题的 item 与代码题的 code_delta，
 # 见《3-文本输入与流式回答》流式事件协议一节与《7-代码问题模式》流式事件一节
 _ITEM_EVENT_TYPES: frozenset[str] = frozenset({"item", "code_delta"})
+
+
+def _screenshot_classification() -> Classification:
+    """截图题的固定判定：默认按代码题处理，不请求分类模型、不检索。
+
+    截图里绝大多数是代码题，但也可能只是问答，所以这里只给一个默认标签；
+    回答模型按截图内容自己判这次要不要写代码，截图 Prompt 里的路由事件
+    负责在明显不需要代码时改走普通题，见《4-截图输入与多模态》。
+
+    :return: 固定判定结果，``source`` 是 ``rules``，``project_scope`` 是 ``none``。
+    """
+    return Classification(
+        question_type=_CODING_QUESTION_TYPE,
+        rag_required=False,
+        matched_rules=("screenshot_default_coding",),
+        reason="截图默认按代码题",
+        source="rules",
+        project_scope="none",
+    )
 
 
 class LLMClient(Protocol):
@@ -355,6 +380,8 @@ class QuestionManager:
         self._on_coding_mode = on_coding_mode
         self._on_model_state = on_model_state
         self._llm_classifier = llm_classifier
+        self._config_force_project_mode = bool(config.rag.force_project_mode)
+        self._project_mode = False
         self._classifier = QuestionClassifier(
             force_project_mode=config.rag.force_project_mode
         )
@@ -407,6 +434,27 @@ class QuestionManager:
         见《8-集成与验收》请求取消与超时管理两节。
         """
         return self._tasks.list_tasks()
+
+    def set_project_mode(self, enabled: bool) -> None:
+        """进入或退出项目模式。
+
+        项目模式下所有问题都检索，也不再请求分类模型；退出后恢复配置里的
+        强制项目模式开关。模式切换时清空分类缓存，避免上一模式的判定
+        沿用到这一模式。
+
+        :param enabled: 是否进入项目模式。
+        """
+        self._project_mode = bool(enabled)
+        force = self._project_mode or self._config_force_project_mode
+        self._classifier.set_force_project_mode(force)
+        self._policy.set_force_project_mode(force)
+        self._classification_cache.clear()
+        log_event(
+            "question.project_mode",
+            "项目模式分类与检索策略已切换",
+            project_mode=self._project_mode,
+            force_retrieval=force,
+        )
 
     def set_voice_text(self, text: str) -> None:
         """记下当前会话的语音文字。
@@ -503,10 +551,16 @@ class QuestionManager:
             # 动集合会连带放掉后面本该被拦的重复文本
             self._seen_normalized.add(normalized)
 
-        classification = await self._classify(effective_text)
+        if has_image or session.image_data_url:
+            # 截图默认按代码题处理，不请求分类模型、不检索；
+            # 回答模型自己判这次要不要写代码，见《4-截图输入与多模态》
+            classification = _screenshot_classification()
+        else:
+            classification = await self._classify(effective_text)
         self._classification = classification
         session.question_type = classification.question_type
         session.rag_required = classification.rag_required
+        session.project_scope = classification.project_scope
         log_event(
             "question.classified",
             "题型判定完成",
@@ -570,10 +624,15 @@ class QuestionManager:
 
         self._abort_active_request("重新分析")
 
-        classification = await self._classify(session.text or "")
+        if session.image_data_url:
+            # 带图会话重新分析同样按截图题处理，不出分类模型
+            classification = _screenshot_classification()
+        else:
+            classification = await self._classify(session.text or "")
         self._classification = classification
         session.question_type = classification.question_type
         session.rag_required = classification.rag_required
+        session.project_scope = classification.project_scope
         session.request_id = str(uuid.uuid4())
 
         decision = self._policy.decide(classification)
@@ -596,6 +655,8 @@ class QuestionManager:
     async def _classify(self, text: str) -> Classification:
         """判定题型与检索需求：优先模型判定，失败回退同步规则。
 
+        纯文本题在普通模式下交给分类模型判三标签；项目模式下不请求分类模型，
+        直接用本地规则结果并由检索策略强制检索。
         注入的模型判定器抛异常或超时时记一条 WARNING，再用同步规则判一次，
         提交流程不受影响。结果按 ``normalize_text(text)`` 缓存在当前会话内，
         同一题重新分析（F10）直接复用，不再请求模型；``new_question`` 清空缓存。
@@ -609,7 +670,7 @@ class QuestionManager:
             return cached
 
         classifier = self._llm_classifier
-        if classifier is None:
+        if self._project_mode or classifier is None:
             result = self._classifier.classify(text)
         else:
             try:
