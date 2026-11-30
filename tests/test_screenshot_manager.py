@@ -462,7 +462,7 @@ async def test_action_screenshot_runs_capture_in_background() -> None:
 
         assert fake.calls == 1
         header = app.query_one(QuestionHeader)
-        assert header.question == "截图提问"
+        assert header.question == "截图提问（默认代码题）"
 
 
 async def test_action_screenshot_without_manager_only_logs() -> None:

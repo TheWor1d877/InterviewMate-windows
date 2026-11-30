@@ -14,14 +14,15 @@ F8 按住说话由 AHK 全局热键（``scripts/windows/hotkeys.ahk``）承担�
 截图管理器用 :meth:`InterviewMateApp.attach_screenshot_manager` 挂进来，
 挂之前界面照常能起。
 
-检索来源面板是临时浮层，按 F3 打开、列出后按 Esc 或再按 F3 关掉，
-见《6-Dify检索与项目知识》检索来源展示一节；临时识别文字显示在状态栏下方的一行，
-见《5-语音输入与流式ASR》状态显示一节。
 
 项目模式复用同一套主界面：底部输入框换成按钮条，内容区在查看上下文时切成
 上下文视图，两者都由项目模式快照驱动，见
 :class:`~app.ui.panels.project_mode.ProjectActionBar` 与
 :class:`~app.ui.panels.project_mode.ProjectContextView`。
+
+检索来源面板是临时浮层，按 F3 打开、列出后按 Esc 或再按 F3 关掉，
+见《6-Dify检索与项目知识》检索来源展示一节；临时识别文字显示在状态栏下方的一行，
+见《5-语音输入与流式ASR》状态显示一节。
 """
 
 from __future__ import annotations
@@ -29,8 +30,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-
-from typing import Any, Awaitable, Callable
+from collections.abc import Callable
+from typing import Any, Awaitable
 
 from textual import on
 from textual.app import App, ComposeResult
@@ -64,7 +65,7 @@ GENERATING_HINT = "生成中"
 STREAM_ERROR_CODE = "E_MODEL_STREAM"
 
 # 截图提问在右栏顶部显示的题面，没有语音文字时用它
-SCREENSHOT_QUESTION_TEXT = "截图提问"
+SCREENSHOT_QUESTION_TEXT = "截图提问（默认代码题）"
 
 
 class InterviewMateApp(App):
@@ -84,6 +85,7 @@ class InterviewMateApp(App):
         config: AppConfig | None = None,
         bus: EventBus | None = None,
         manager: Any | None = None,
+
         project_controller: ProjectModeController | None = None,
     ) -> None:
         super().__init__()
@@ -153,6 +155,7 @@ class InterviewMateApp(App):
         mapping = (
             (hotkeys.screenshot, "screenshot"),
             (hotkeys.project_mode, "project_mode_toggle"),
+            (hotkeys.reanalyze, "project_mic_toggle"),
             (hotkeys.project_mic, "project_mic_toggle"),
             (hotkeys.project_send, "project_send"),
             (hotkeys.new_question, "new_question"),
@@ -271,7 +274,6 @@ class InterviewMateApp(App):
         self._bus.subscribe(STATUS_EVENT_TYPE, self._handle_status_update)
         self._bus.subscribe(PROJECT_CHANGED_EVENT, self._handle_project_changed)
         panel = RagSourcesPanel(id="rag-sources")
-        # 浮层默认隐藏，按 F3 才打开
         panel.display = False
         await self.mount(panel)
         self._apply_project_snapshot(self._project.snapshot())
@@ -321,6 +323,7 @@ class InterviewMateApp(App):
     def screenshot_manager(self) -> Any | None:
         """应用使用的截图管理器，没有挂上时是 None。"""
         return self._screenshot_manager
+
 
     def show_question(self, text: str) -> None:
         """把当前问题显示到右栏顶部。
@@ -394,7 +397,7 @@ class InterviewMateApp(App):
         panel.clear()
         self._close_rag_sources()
 
-    def show_voice_text(self, text: str) -> None:
+    def show_voice_text(self, text: str, *, role: str = "voice") -> None:
         """把临时识别文字显示到状态栏下方的一行。
 
         这一行显示的是当前这段语音的累计文本：
@@ -419,7 +422,7 @@ class InterviewMateApp(App):
         if panel is None:
             # 组件还没挂上，等下一次挂载
             return
-        panel.show_text(self._voice_text)
+        panel.show_text(self._voice_text, role=role)
 
     def clear_voice_text(self) -> None:
         """清掉状态栏下方的临时识别文字。
@@ -463,14 +466,14 @@ class InterviewMateApp(App):
         )
 
     def _handle_project_changed(self, event: ProjectChanged) -> None:
-        """项目模式快照刷新到面板与状态栏下方的临时转写行。"""
+        """项目模式快照刷新到面板与双角色临时转写行。"""
         self._apply_project_snapshot(event.snapshot)
         if event.snapshot.project_mode:
             partials = event.snapshot.partials
             role = "answer" if partials.get("answer") else "question"
             text = partials.get(role, "")
             if text:
-                self.show_voice_text(text)
+                self.show_voice_text(text, role=role)
             else:
                 self.clear_voice_text()
         else:
@@ -534,9 +537,8 @@ class InterviewMateApp(App):
     # ------------------------------------------------------------------
     # 快捷键动作
     # ------------------------------------------------------------------
-
     def action_screenshot(self) -> None:
-        """截图键（F7）：截图并立即提交。
+        """F7：截图并立即提交。
 
         截图后端最多阻塞 120 秒（Windows 侧截图失败时会等待到超时后返回错误提示），
         所以整个流程放后台跑，界面不被卡住。
@@ -566,37 +568,6 @@ class InterviewMateApp(App):
             return
         self.show_screenshot_question()
         self._spawn(manager.capture_and_submit(), "capture_and_submit")
-
-    def action_new_question(self) -> None:
-        """Ctrl+N：创建新问题。
-
-        右栏顶部的问题、检索来源与语音临时文字一起清掉，
-        检索来源是当前会话的内容，新问题开始就不再留着。
-        输入路由器也做一次会话级重置：会合中留的语音文字作废，
-        旧会话的截图不带到新会话，见《8-集成与验收》请求取消一节。
-        """
-        self.clear_question()
-        self.clear_rag_sources()
-        self.clear_voice_text()
-        self._call_manager("new_question")
-        router = self._input_router
-        if router is not None:
-            router.reset_session()
-            log_event(
-                "ui.input_router_reset",
-                "已重置输入路由器的会话状态",
-                level="DEBUG",
-            )
-
-    def action_cancel(self) -> None:
-        """Esc：检索来源浮层开着时先关掉浮层，否则取消当前模型任务。"""
-        if self._close_rag_sources():
-            return
-        self._call_manager("cancel")
-
-    def action_reanalyze(self) -> None:
-        """F10（普通模式）：重新分析当前问题。"""
-        self._start_generation("reanalyze")
 
     def action_project_mode_toggle(self, *, check_global: bool = True) -> None:
         """F9 快捷键或按钮：切换项目模式。
@@ -644,6 +615,37 @@ class InterviewMateApp(App):
         self.acknowledge_action("context-view-toggle")
         self._spawn(self._project.refresh_context(), "context-refresh")
         self._project.toggle_context_view()
+
+    def action_new_question(self) -> None:
+        """Ctrl+N：创建新问题。
+
+        右栏顶部的问题、检索来源与语音临时文字一起清掉，
+        检索来源是当前会话的内容，新问题开始就不再留着。
+        输入路由器也做一次会话级重置：会合中留的语音文字作废，
+        旧会话的截图不带到新会话，见《8-集成与验收》请求取消一节。
+        """
+        self.clear_question()
+        self.clear_rag_sources()
+        self.clear_voice_text()
+        self._call_manager("new_question")
+        router = self._input_router
+        if router is not None:
+            router.reset_session()
+            log_event(
+                "ui.input_router_reset",
+                "已重置输入路由器的会话状态",
+                level="DEBUG",
+            )
+
+    def action_cancel(self) -> None:
+        """Esc：检索来源浮层开着时先关掉浮层，否则取消当前模型任务。"""
+        if self._close_rag_sources():
+            return
+        self._call_manager("cancel")
+
+    def action_reanalyze(self) -> None:
+        """F10（普通模式）：重新分析当前问题。"""
+        self._start_generation("reanalyze")
 
     def action_show_rag_sources(self) -> None:
         """F3：打开或关闭检索来源面板。

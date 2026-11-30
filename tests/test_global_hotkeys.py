@@ -484,29 +484,35 @@ def test_ahk_script_registers_hotkeys_globally() -> None:
     # F8 松开：独立的 up 热键发 voice-stop
     assert "F8 up::" in text
     assert 'RunHotkey("voice-stop")' in text
-    # F7 截图；F9 进出项目模式、F10 启停采集、F11 发送最后一句
-    assert 'F7::RunHotkey("screenshot")' in text
-    assert 'F9::RunHotkey("project-mode-toggle")' in text
-    assert 'F10::RunHotkey("project-mic-toggle")' in text
-    assert 'F11::RunHotkey("project-send-question")' in text
+    # F7 截图；F9 进出项目模式、F10 启停采集、F11 发送最后一句。
+    # 每个热键的线程体都是「发动作 + KeyWait 等物理松开」：Run 异步启动
+    # 后线程立即走到 KeyWait 并占住线程槽，按住超过键盘重复延迟也不会
+    # 连发动作（F9 按住不放会切进又切出，就是这么防住的）。
+    assert 'RunHotkey("screenshot")' in text
+    assert 'KeyWait "F7"' in text
+    assert 'RunHotkey("project-mode-toggle")' in text
+    assert 'KeyWait "F9"' in text
+    assert 'RunHotkey("project-mic-toggle")' in text
+    assert 'KeyWait "F10"' in text
+    assert 'RunHotkey("project-send-question")' in text
+    assert 'KeyWait "F11"' in text
+    # 动作用 Run 异步启动，热键线程不等进程退出（历史 RunWait 会把
+    # 热键线程卡到进程结束，按键堆积丢失，是「所有按键迟钝」的根因）
+    assert "RunWait(" not in text
     # 上下文视图不再占热键，改由界面按钮进入
     assert "context-view-toggle" not in text
     assert "context-clear" not in text
 
 
 def test_ahk_script_calls_cli_hotkey_actions() -> None:
-    """脚本经 ``python -m app.cli hotkey`` 触发全部六条动作。"""
+    """脚本经轻量入口 ``python -m app.hotkey_client`` 触发全部六条动作。
+
+    app.cli 顶层连带整条应用链，进程启动实测约 1.9 秒；hotkey_client 只
+    导入进程通信模块，进程启动约 0.2 秒，按住说话才不会丢开头。
+    """
     text = _ahk_script().read_text(encoding="utf-8")
-    assert "-m app.cli hotkey " in text
-    for action in (
-        "voice-start",
-        "voice-stop",
-        "screenshot",
-        "project-mode-toggle",
-        "project-mic-toggle",
-        "project-send-question",
-    ):
-        assert f'"{action}"' in text
+    assert "-m app.hotkey_client " in text
+    assert "-m app.cli hotkey" not in text
 
 
 def test_ahk_script_has_no_machine_specific_paths() -> None:

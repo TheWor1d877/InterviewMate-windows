@@ -2,7 +2,7 @@
 
 Windows 侧 F9/F10/F11 由 AutoHotkey 经 socket 送到主进程，所以这里直接调
 :meth:`MainState.project_action`，与 AHK 走同一条路：F9 只预加载两路引擎，
-F10 只启停采集，F11 取对话日志最后一句连同挂着的截图一起提交。
+F10 只启停采集，F11 把对话上下文整体连同挂着的截图一起提交。
 """
 
 from __future__ import annotations
@@ -69,6 +69,7 @@ class FakeManager:
     def __init__(self) -> None:
         self.submissions: list[tuple[str, str]] = []
         self.images: list[str | None] = []
+        self.query_texts: list[str] = []
         self.project_modes: list[bool] = []
 
     def set_project_mode(self, enabled: bool) -> None:
@@ -80,9 +81,11 @@ class FakeManager:
         image_data_url: str | None = None,
         *,
         dialogue_context: str | None = None,
+        query_text: str | None = None,
     ) -> None:
         self.submissions.append((text, dialogue_context or ""))
         self.images.append(image_data_url)
+        self.query_texts.append(query_text or "")
 
     async def reanalyze(self) -> None:
         self.submissions.append(("reanalyze", ""))
@@ -236,8 +239,8 @@ async def test_project_mic_toggle_stop_submits_nothing_without_sentences(
     assert app.statuses[-1]["hint"] == "已停止采集，按 F11 发送"
 
 
-async def test_project_send_question_submits_last_sentence(tmp_path: Any) -> None:
-    """F11 从日志取最后一句提交，只补一行问题记号。"""
+async def test_project_send_question_submits_full_context(tmp_path: Any) -> None:
+    """F11 整体提交对话上下文：无问题文本、不补问题标记行。"""
     state, app, manager, _core, log, _bus = _assemble(tmp_path)
     await state.project_action(ACTION_PROJECT_MODE_TOGGLE)
     log.append(ROLE_INTERVIEWER, "上一句面试官的话。")
@@ -245,34 +248,61 @@ async def test_project_send_question_submits_last_sentence(tmp_path: Any) -> Non
     result = await state.project_action(ACTION_PROJECT_SEND_QUESTION)
 
     assert result["result"] == "ok"
-    assert manager.submissions[0][0] == "上一句面试官的话。"
-    assert "上一句面试官的话。" in manager.submissions[0][1]
+    # 问题字段为空：没有单独的问题文本
+    assert manager.submissions[0][0] == ""
+    # 上下文整体进对话上下文，按段渲染带角色标签与段时间戳
+    context = manager.submissions[0][1]
+    assert "[面试官] 上一句面试官的话。" in context
+
+    # 取材 query 是面试官发言拼接
+    assert manager.query_texts[0] == "上一句面试官的话。"
+    # 右栏题面显示取材文本
     assert app.questions[-1] == "上一句面试官的话。"
-    assert log.full_text.count("**[问题]**") == 1
-
-    # 再按一次还是同一句，记号不重复写
-    await state.project_action(ACTION_PROJECT_SEND_QUESTION)
-    assert log.full_text.count("**[问题]**") == 1
+    # 不再补 **[问题]** 标记行
+    assert log.full_text.count("**[问题]**") == 0
 
 
-async def test_project_send_question_submits_answer_role_line(tmp_path: Any) -> None:
-    """最后一句是我自己的话时 F11 照样提交，记号带原角色。"""
-    state, app, manager, _core, log, _bus = _assemble(tmp_path)
+async def test_project_send_question_query_excludes_self_lines(tmp_path: Any) -> None:
+    """取材 query 只含面试官发言，我的话不进分类与检索取材。"""
+    state, _app, manager, _core, log, _bus = _assemble(tmp_path)
     await state.project_action(ACTION_PROJECT_MODE_TOGGLE)
     log.append(ROLE_INTERVIEWER, "先说一句面试官的话。")
-    log.append(ROLE_SELF, "我自己的话也能当问题发出去。")
+    log.append(ROLE_SELF, "我自己的话不算取材。")
 
     result = await state.project_action(ACTION_PROJECT_SEND_QUESTION)
 
     assert result["result"] == "ok"
-    assert manager.submissions[0][0] == "我自己的话也能当问题发出去。"
-    assert app.questions[-1] == "我自己的话也能当问题发出去。"
-    marked = [line for line in log.full_text.splitlines() if "**[问题]**" in line]
-    assert len(marked) == 1 and f"[{ROLE_SELF}]" in marked[0]
+    assert manager.submissions[0][0] == ""
+    context = manager.submissions[0][1]
+    # 上下文整体提交，两段话都在
+    assert "[面试官] 先说一句面试官的话。" in context
+    assert "[我] 我自己的话不算取材。" in context
+    # 取材只有面试官的话
+    assert manager.query_texts[0] == "先说一句面试官的话。"
+    assert log.full_text.count("**[问题]**") == 0
+
+
+async def test_project_send_question_resets_query_after_submit(
+    tmp_path: Any,
+) -> None:
+    """F11 提交发出即重置取材起点：下一轮只取新发言。"""
+    state, _app, manager, _core, log, _bus = _assemble(tmp_path)
+    await state.project_action(ACTION_PROJECT_MODE_TOGGLE)
+    log.append(ROLE_INTERVIEWER, "第一道题是什么？")
+    log.append(ROLE_INTERVIEWER, "第一道题的补充。")
+
+    await state.project_action(ACTION_PROJECT_SEND_QUESTION)
+    assert manager.query_texts[0] == "第一道题是什么？第一道题的补充。"
+
+    log.append(ROLE_INTERVIEWER, "第二道题怎么答？")
+    await state.project_action(ACTION_PROJECT_SEND_QUESTION)
+
+    assert manager.query_texts[1] == "第二道题怎么答？"
+    assert len(manager.submissions) == 2
 
 
 async def test_project_send_question_stops_capture_first(tmp_path: Any) -> None:
-    """采集中按 F11 先停采集并冲刷，再取最后一句提交。"""
+    """采集中按 F11 先停采集并冲刷，再整体提交上下文。"""
     state, _app, manager, core, log, _bus = _assemble(tmp_path)
     await state.project_action(ACTION_PROJECT_MODE_TOGGLE)
     await state.project_action(ACTION_PROJECT_MIC_TOGGLE)
@@ -285,7 +315,8 @@ async def test_project_send_question_stops_capture_first(tmp_path: Any) -> None:
     assert not core.running
     assert core.stops == 1
     assert not state.audio_on
-    assert manager.submissions[0][0] == "采集中说出的一句。"
+    assert manager.submissions[0][0] == ""
+    assert "[面试官] 采集中说出的一句。" in manager.submissions[0][1]
 
 
 async def test_project_send_question_unavailable_without_sentence_or_image(
@@ -463,8 +494,9 @@ async def test_project_screenshot_attaches_and_sends_on_f11(tmp_path: Any) -> No
 
     await state.project_action(ACTION_PROJECT_SEND_QUESTION)
 
-    assert manager.submissions[0][0] == "这个项目如何保证一致性？"
+    assert manager.submissions[0][0] == ""
     assert manager.images[0] == IMAGE_DATA_URL
+    assert manager.query_texts[0] == "这个项目如何保证一致性？"
     assert app.questions[-1] == "这个项目如何保证一致性？"
     assert state._project_chain.question_image == ""
     # 图被消费后快照里不再挂着

@@ -20,7 +20,11 @@ import pytest
 from app.config import AppConfig, load_config
 from app.core.exceptions import ModelAuthError, ModelTimeoutError
 from app.core.question_classifier import Classification
-from app.core.question_manager import QuestionManager, RetrievalFunc
+from app.core.question_manager import (
+    DIALOGUE_CONTEXT_NOTES,
+    QuestionManager,
+    RetrievalFunc,
+)
 from app.inputs.text_input import build_text_input
 from app.llm.prompt_manager import PromptManager
 
@@ -190,7 +194,9 @@ def make_manager(
         parsers.append(parser)
         return parser
 
-    def build_messages(question: str, question_type: str) -> list[dict[str, str]]:
+    def build_messages(
+        question: str, question_type: str, context: str | None = None
+    ) -> list[dict[str, str]]:
         return [{"role": "user", "content": question}]
 
     manager = QuestionManager(
@@ -830,3 +836,72 @@ async def test_project_mode_exit_restores_classifier() -> None:
     assert session.rag_required is False
     assert classifier.calls == [QUESTION_TWO]
     assert retriever.queries == []
+
+async def test_project_submit_without_text_uses_context_and_query() -> None:
+    """项目模式无题面提交：上下文与说明句进 user 消息，取材进分类与检索。"""
+    classifier = FakeLLMClassifier(error=AssertionError("项目模式不应请求分类模型"))
+    retriever = FakeRetriever()
+    manager, client, _parsers, _sink = make_manager(
+        llm_classifier=classifier, retrieve=retriever
+    )
+
+    manager.set_project_mode(True)
+    await manager.submit_text(
+        "",
+        dialogue_context="对话上下文：\n12:00:00 [面试官] 介绍一下这个项目。",
+        query_text="介绍一下这个项目。",
+    )
+
+    session = manager.current_session
+    assert session is not None
+    # 没有单独的问题文本
+    assert session.text is None
+    assert session.dialogue_context.startswith("对话上下文：")
+    assert session.query_text == "介绍一下这个项目。"
+    # 分类与检索都用取材 query
+    assert retriever.queries == ["介绍一下这个项目。"]
+    # 上下文与说明句进了 user 消息，不再有「问题：」硬拼装
+    assert len(client.calls) == 1
+    content = client.calls[0][0][0]["content"]
+    assert "对话上下文" in content
+    assert "[面试官] 介绍一下这个项目。" in content
+    assert DIALOGUE_CONTEXT_NOTES in content
+    assert "问题：" not in content
+
+
+async def test_project_submit_repeats_not_deduplicated() -> None:
+    """项目模式提交不受文本去重限制：同一上下文按两次 F11 都发出。"""
+    manager, client, _parsers, _sink = make_manager()
+
+    manager.set_project_mode(True)
+    context = "对话上下文：\n12:00:00 [面试官] 同一个问题。"
+    await manager.submit_text("", dialogue_context=context, query_text="同一个问题。")
+    await manager.submit_text("", dialogue_context=context, query_text="同一个问题。")
+
+    assert len(client.calls) == 2
+
+
+async def test_project_submit_empty_context_still_blocked() -> None:
+    """项目模式开关没开时空文本照旧拦截，普通模式行为零变化。"""
+    manager, client, _parsers, _sink = make_manager()
+
+    await manager.submit_text("")
+
+    assert manager.current_session is None
+    assert client.calls == []
+
+
+async def test_project_reanalyze_uses_query_for_retrieval() -> None:
+    """项目模式重新分析时检索查询用取材 query。"""
+    retriever = FakeRetriever()
+    manager, _client, _parsers, _sink = make_manager(retrieve=retriever)
+
+    manager.set_project_mode(True)
+    await manager.submit_text(
+        "",
+        dialogue_context="对话上下文：\n12:00:00 [面试官] 介绍一下这个项目。",
+        query_text="介绍一下这个项目。",
+    )
+    await manager.reanalyze()
+
+    assert retriever.queries == ["介绍一下这个项目。", "介绍一下这个项目。"]

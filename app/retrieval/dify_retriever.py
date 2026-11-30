@@ -6,7 +6,7 @@
   请求头带 ``Authorization: Bearer {api_key}`` 与 ``Content-Type: application/json``；
 - Dify 检索请求体一节：请求体含 ``query`` 与 ``retrieval_model``，
   外部知识库把 ``retrieval_model`` 换成 ``external_retrieval_model``，
-  ``query`` 最长 250 字符，超长时客户端截断；
+  ``query`` 最长 500 字符，超长时客户端截断并保留尾部（最新内容）；
   ``retrieval_model`` 里的 ``search_method``、``reranking_enable``、
   ``score_threshold_enabled``、``score_threshold``、``top_k`` 五项服务端都要求带上，
   缺一项就以 HTTP 400 拒收，且不继承知识库里已有的检索设置；
@@ -62,8 +62,9 @@ __all__ = [
 # 默认检索参数，取值见《6-Dify检索与项目知识》检索参数一节
 DEFAULT_TOP_K: int = 4
 DEFAULT_TIMEOUT: float = 8.0
-# query 长度上限，见《接口契约》Dify 检索请求体一节
-DEFAULT_MAX_QUERY_LENGTH: int = 250
+# query 长度上限，见《接口契约》Dify 检索请求体一节；
+# 项目模式取材 query 上限与之对齐（DialogueLog.DEFAULT_QUERY_MAX_CHARS）
+DEFAULT_MAX_QUERY_LENGTH: int = 500
 
 # 检索方式，Dify 的检索端点必填该项，见《接口契约》Dify 检索请求体一节
 DEFAULT_SEARCH_METHOD: str = "hybrid_search"
@@ -326,9 +327,11 @@ class DifyRetriever(RetrievalProvider):
         return {"query": text, self._model_key: model}
 
     def _prepare_query(self, query: str) -> str:
-        """查询超长时截断，发出去的请求一定在限制之内。
+        """查询超长时截断并保留尾部，发出去的请求一定在限制之内。
 
-        见《6-Dify检索与项目知识》检索参数一节与《接口契约》Dify 检索请求体一节。
+        保留尾部即保留最新内容：项目模式的取材 query 从尾部往前累计
+        面试官发言，最新发言在尾部。见《6-Dify检索与项目知识》检索参数
+        一节与《接口契约》Dify 检索请求体一节。
         """
         text = query if isinstance(query, str) else str(query or "")
         limit = self._max_query_length
@@ -340,12 +343,12 @@ class DifyRetriever(RetrievalProvider):
             )
         log_event(
             "dify.query.truncated",
-            "检索查询超长，已在客户端截断",
+            "检索查询超长，已在客户端截断（保留尾部）",
             level="WARNING",
             original_length=len(text),
             limit=limit,
         )
-        return text[:limit]
+        return text[-limit:]
 
     async def _post(self, payload: dict[str, Any]) -> TransportResponse:
         """发请求并把传输层异常映射成 Dify 异常。"""

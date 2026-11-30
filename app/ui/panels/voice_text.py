@@ -55,15 +55,7 @@ class VoiceTextPanel(Static):
     # 对外接口
     # ------------------------------------------------------------------
     def show_text(self, text: str, *, role: str = "voice") -> None:
-        """显示一行临时识别文字。
-
-        空串或纯空白按清空处理：整行隐藏，状态栏回到两行。
-        文字超长时按控件宽度截断，不把布局撑开。
-
-        :param text: 临时识别文字。
-        :param role: 这一行的角色：``question`` 显示「问题」，``answer`` 显示
-            「回答」，其余显示「语音」。项目模式的双路临时转写用它区分说话人。
-        """
+        """显示一行临时识别文字；项目模式可标明问题或回答角色。"""
         stripped = text.strip()
         if not stripped:
             self.clear()
@@ -77,7 +69,7 @@ class VoiceTextPanel(Static):
         self.refresh(layout=True)
 
     def clear(self) -> None:
-        """清空临时识别文字，整行隐藏，标签复位成「语音」。"""
+        """清空临时识别文字，整行隐藏。"""
         self._text = ""
         self._role = VOICE_LABEL
         self.display = False

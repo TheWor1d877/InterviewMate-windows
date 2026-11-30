@@ -46,10 +46,10 @@ def test_classify_function_signature_is_coding() -> None:
     assert "coding_block" in result.matched_rules
 
 
-def test_classify_error_stack_is_debugging() -> None:
-    """含报错堆栈判为 debugging。"""
+def test_classify_error_stack_is_coding() -> None:
+    """含报错堆栈判为 coding，三标签口径下排错题并入 coding。"""
     result = QuestionClassifier().classify(ERROR_TEXT)
-    assert result.question_type == "debugging"
+    assert result.question_type == "coding"
     assert "error_stack" in result.matched_rules
 
 
@@ -103,10 +103,10 @@ def test_explicit_coding_request_is_coding(question: str) -> None:
     assert result.question_type == "coding"
 
 
-def test_classify_system_design_feature_is_system_design() -> None:
-    """含系统设计特征判为 system_design。"""
+def test_classify_system_design_feature_is_conceptual() -> None:
+    """含系统设计特征判为 conceptual，三标签口径下设计题并入概念题。"""
     result = QuestionClassifier().classify(SYSTEM_DESIGN_TEXT)
-    assert result.question_type == "system_design"
+    assert result.question_type == "conceptual"
     assert "system_design_feature" in result.matched_rules
 
 
@@ -143,10 +143,10 @@ def test_coding_does_not_require_rag_by_default() -> None:
     assert result.rag_required is False
 
 
-def test_debugging_does_not_require_rag_by_default() -> None:
-    """debugging 默认不检索。"""
+def test_error_stack_does_not_require_rag_by_default() -> None:
+    """报错堆栈判出的 coding 默认不检索。"""
     result = QuestionClassifier().classify(ERROR_TEXT)
-    assert result.question_type == "debugging"
+    assert result.question_type == "coding"
     assert result.rag_required is False
 
 

@@ -4,7 +4,6 @@
 左边放不下时从右端去掉整项，不留半截，右边的退出键始终保留。
 
 提示项里的键名取自配置里的 ``hotkeys`` 段，改配置这一栏跟着变。
-项目模式只列当前要用的五项，见 :func:`build_project_hotkey_items`。
 """
 
 from __future__ import annotations
@@ -64,7 +63,7 @@ def build_hotkey_items(hotkeys: HotkeySettings) -> list[tuple[str, str]]:
         (key_label(hotkeys.screenshot), "截图"),
         ("Enter", "提交"),
         (key_label(hotkeys.voice_toggle), "说话"),
-        (key_label(hotkeys.project_mic), "重分析"),
+        (key_label(hotkeys.reanalyze), "重分析"),
         (key_label(hotkeys.project_mode), "项目模式"),
         (key_label(hotkeys.new_question), "新问题"),
         (key_label(hotkeys.cancel), "取消"),

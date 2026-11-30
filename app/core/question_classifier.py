@@ -2,11 +2,12 @@
 
 判定顺序与关键词见《3-文本输入与流式回答》题型判定一节：
 
-1. 输入含完整代码块、函数签名、报错堆栈，判为 ``coding`` 或 ``debugging``；
+1. 输入含完整代码块、函数签名、报错堆栈，判为 ``coding``（排错题并入 coding）；
 2. 输入命中项目类关键词，判为 ``project``；
-3. 输入含算法题特征，判为 ``coding``；
-4. 输入含系统设计特征，判为 ``system_design``；
-5. 都命中不了，判为 ``unknown``。
+3. 输入含概念问法特征判 ``conceptual``，含算法题特征判 ``coding``；
+4. 输入含系统设计特征，判为 ``conceptual``（设计题按概念题口径作答）；
+5. 都命中不了，判为 ``unknown``，只表示「没判出题型」，
+   不是与 conceptual/coding/project 并列的常规题型。
 
 ``question_type`` 之外另有一个项目范围维度 ``project_scope``，取值三档：
 
@@ -44,7 +45,7 @@ __all__ = [
 # 项目范围维度的合法取值：none 是简答题，mixed 是简答题带项目，full 是项目题
 PROJECT_SCOPES: frozenset[str] = frozenset({"none", "mixed", "full"})
 
-# 报错堆栈与错误信息特征，命中判 debugging
+# 报错堆栈与错误信息特征：命中排错题，三标签口径下判 coding
 DEBUGGING_MARKERS: tuple[str, ...] = (
     "traceback",
     "stacktrace",
@@ -92,16 +93,19 @@ ALGORITHM_MARKERS: tuple[str, ...] = (
     "力扣",
 )
 
-# 知识点问法优先于算法名词：概念题里的实现只是回答内容
+# 知识点问法优先于算法名词：概念题里的实现只是回答内容。
+# 「为什么」「是什么」「有哪些」「有什么」覆盖原理与列举类问法，
+# 三标签口径下这类没有「解释」「什么是」字样的题也归 conceptual。
 CONCEPTUAL_MARKERS: tuple[str, ...] = (
-    "什么是", "介绍", "解释", "讲讲", "原理", "概念", "区别", "对比",
+    "什么是", "是什么", "为什么", "介绍", "解释", "讲讲", "原理", "概念",
+    "区别", "对比", "有哪些", "有什么",
 )
 CODING_REQUEST_MARKERS: tuple[str, ...] = (
     "写代码", "编写代码", "写一段代码", "代码实现", "实现代码", "完整代码",
     "用代码实现", "写出代码", "给出代码", "写个代码", "写程序", "编写程序",
 )
 
-# 系统设计特征，命中判 system_design
+# 系统设计特征：命中设计题，三标签口径下判 conceptual（按概念题口径作答）
 SYSTEM_DESIGN_MARKERS: tuple[str, ...] = (
     "设计一个",
     "设计一套",
@@ -232,7 +236,7 @@ class QuestionClassifier:
             if has_code_block or has_signature:
                 matched = matched + ("coding_block",)
             return Classification(
-                question_type="debugging",
+                question_type="coding",
                 rag_required=self._rag_required(project_hit=project_hit),
                 matched_rules=matched,
                 project_scope=scope,
@@ -274,16 +278,17 @@ class QuestionClassifier:
                 project_scope=scope,
             )
 
-        # 规则 4：系统设计特征
+        # 规则 4：系统设计特征，三标签口径下判 conceptual
         if _contains_any(normalized, SYSTEM_DESIGN_MARKERS):
             return Classification(
-                question_type="system_design",
+                question_type="conceptual",
                 rag_required=self._rag_required(project_hit=project_hit),
                 matched_rules=("system_design_feature",),
                 project_scope=scope,
             )
 
-        # 规则 5：都命中不了
+        # 规则 5：都命中不了。unknown 只表示「没判出题型」的兜底，
+        # 不是与三标签并列的常规题型；会话与提示词的默认值仍是它
         return Classification(
             question_type="unknown",
             rag_required=self._rag_required(project_hit=project_hit),

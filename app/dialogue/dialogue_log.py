@@ -14,11 +14,16 @@
 内存里留一份按写入顺序排的行缓存：
 
 - :attr:`full_text` 返回缓存全文，供界面的上下文视图用；
-- :meth:`recent_text` 按时间序从尾部取 ``max_chars`` 个字符，在行边界
-  截断，不重排，喂给前缀缓存类模型的上下文时顺序稳定；上下文不带时间戳，
-  日志文件仍带；
+- :meth:`recent_text` 把同一角色连续的句子合并成「发言段」，按时间序从
+  尾部取 ``max_chars`` 个字符，在段边界截断，不重排；界面的上下文视图
+  与发给模型的对话上下文都用它。段行格式是
+  ``{HH:MM:SS} [{角色}] {段正文}``，段时间戳取段内第一句，正文是段内
+  各句按时间序连接，日志文件仍逐句落库、格式不变；
+- :meth:`interviewer_query` 取材分类与检索用的 query：上一次
+  :meth:`reset_query_start` 以来面试官发言的拼接，上限内取尾部并按
+  句子边界切；F11 提交发出后重置起点，下一轮从新起点累计；
 - :meth:`latest_text` 取最后一条句子的正文，去掉时间戳、角色与问题记号，
-  项目模式下发最后一句用它，不限角色。
+  不限角色。
 
 写文件用追加模式：落库由句末标点或时间窗口触发，秒级频率，
 每句开关一次文件足够，不需要常驻句柄。
@@ -38,6 +43,8 @@ __all__ = [
     "ROLES",
     "QUESTION_MARK_PREFIX",
     "DEFAULT_DIALOGUE_LOG_DIR",
+    "DEFAULT_QUERY_MAX_CHARS",
+    "QUERY_SENTENCE_PUNCTUATIONS",
     "DialogueLog",
 ]
 
@@ -57,17 +64,16 @@ QUESTION_MARK_PREFIX: str = "**[问题]**"
 # 默认日志目录：logs/dialogues 已被 gitignore，见《2-骨架与配置》日志一节
 DEFAULT_DIALOGUE_LOG_DIR: Path = REPO_ROOT / "logs" / "dialogues"
 
-# 行首时间戳：``{HH:MM:SS} ``，拼上下文时去掉，落盘内容保留
+# 行首时间戳：``{HH:MM:SS} ``，段渲染时保留并取段内第一句的时间戳
 _TIMESTAMP_PREFIX = re.compile(r"^\d{2}:\d{2}:\d{2} ")
 
+# 取材 query 的默认上限：上一次 F11 提交以来面试官发言的拼接截到这里，
+# 超长取尾部、按句子边界切，保留最新内容
+DEFAULT_QUERY_MAX_CHARS: int = 500
 
-def _strip_timestamp(line: str) -> str:
-    """去掉行首的 ``{HH:MM:SS} ``，解析不出句子的行原样返回。
+# 取材 query 切句用的句末标点，与项目模式按句落库的标点集合一致
+QUERY_SENTENCE_PUNCTUATIONS: str = "。！？；…?!;"
 
-    :param line: 行缓存里的一行。
-    :returns: 不带时间戳的行，``[角色]`` 与 ``**[问题]**`` 记号保留。
-    """
-    return _TIMESTAMP_PREFIX.sub("", line, count=1)
 
 
 def _clean_text(text: str) -> str:
@@ -102,6 +108,71 @@ def _parse_line(line: str) -> tuple[str, str, bool] | None:
     return role[1:-1], text, False
 
 
+def _segments(lines: "list[str]") -> "list[tuple[str, str, str]]":
+    """把行缓存按「发言段」合并：同一角色连续的句子归一段。
+
+    :param lines: 行缓存。
+    :returns: ``(段时间戳, 角色, 段正文)`` 列表，按时间序。段时间戳取
+        段内第一句的 ``HH:MM:SS``，正文是段内各句按时间序连接，
+        ``**[问题]**`` 记号剥掉。解析不出角色的行跳过。
+    """
+    segments: list[tuple[str, str, str]] = []
+    for line in lines:
+        parsed = _parse_line(line)
+        if parsed is None:
+            continue
+        match = _TIMESTAMP_PREFIX.match(line)
+        ts = match.group(0).strip() if match else ""
+        role, text, _marked = parsed
+        if segments and segments[-1][1] == role:
+            prev_ts, prev_role, prev_text = segments[-1]
+            segments[-1] = (prev_ts, prev_role, prev_text + text)
+        else:
+            segments.append((ts, role, text))
+    return segments
+
+
+def _split_sentences(text: str) -> "list[str]":
+    """按句末标点把一段文本切成句子，标点归前句，尾部残句单独成句。
+
+    :param text: 待切分的拼接文本。
+    :returns: 句子列表，按时间序。
+    """
+    sentences: list[str] = []
+    start = 0
+    for index, char in enumerate(text):
+        if char in QUERY_SENTENCE_PUNCTUATIONS:
+            sentences.append(text[start : index + 1])
+            start = index + 1
+    if start < len(text):
+        sentences.append(text[start:])
+    return sentences
+
+
+def _tail_by_sentences(text: str, limit: int) -> str:
+    """取不超过 ``limit`` 字的尾部，按句子边界切。
+
+    从尾部往前累计完整的句子，装不下下一句就停在句子边界，整句保留；
+    单句自己超限时截它的尾部，保证至少有内容。
+
+    :param text: 拼接好的原文。
+    :param limit: 字符数上限，非正数时返回空串。
+    :returns: 截取后的尾部文本。
+    """
+    if limit <= 0 or not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    tail = ""
+    for sentence in reversed(_split_sentences(text)):
+        if len(tail) + len(sentence) > limit:
+            break
+        tail = sentence + tail
+    if not tail:
+        tail = text[-limit:]
+    return tail
+
+
 class DialogueLog:
     """对话日志：每个会话一个 md 文件，按句追加。
 
@@ -114,6 +185,9 @@ class DialogueLog:
         self._session_path: Path | None = None
         # 按写入顺序排的行缓存，recent_text 与 full_text 都从这里出
         self._lines: list[str] = []
+        # 取材 query 的起点：行缓存里的行索引，从它往后取面试官发言。
+        # F11 提交发出后移到当前末尾，开新会话时归零
+        self._query_start: int = 0
 
     # ------------------------------------------------------------------
     # 属性
@@ -163,6 +237,7 @@ class DialogueLog:
         self._session_id = name
         self._session_path = path
         self._lines = []
+        self._query_start = 0
         log_event(
             "dialogue.session_started",
             "开始新的对话会话",
@@ -238,34 +313,60 @@ class DialogueLog:
         )
 
     def recent_text(self, max_chars: int = 8000) -> str:
-        """按时间序返回最近 ``max_chars`` 个字符的上下文全文。
+        """按时间序返回最近 ``max_chars`` 个字符的上下文，按发言段合并。
 
-        从行缓存尾部往前收集完整的行，在行边界截断，不重排，
-        喂给前缀缓存类模型时顺序稳定。最近一行自己超限时取它的尾部，
-        保证至少有内容。
-
-        上下文不带时间戳，日志文件仍带：每行开头的 ``{HH:MM:SS} `` 在拼
-        上下文时去掉，``[角色]`` 标签与 ``**[问题]**`` 记号保留；解析不出
-        句子的行原样保留。行缓存与落盘内容不动。
+        同一角色连续的句子合并成一段，一段一行，行格式是
+        ``{HH:MM:SS} [{角色}] {段正文}``：段时间戳取段内第一句，正文是
+        段内各句按时间序连接，``**[问题]**`` 记号剥掉。从尾部往前收完整
+        的段，在段边界截断，不重排，喂给前缀缓存类模型的上下文时顺序
+        稳定；最近一段自己超限时截它的尾部，保证至少有内容。
+        日志文件仍逐句落库，行格式不变。
 
         :param max_chars: 字符数上限，非正数时返回空串。
-        :returns: 最近上下文全文，按时间序（早 → 晚）。
+        :returns: 最近上下文，按时间序（早 → 晚）。
         """
         if max_chars <= 0 or not self._lines:
             return ""
         selected: list[str] = []
         total = 0
-        for line in reversed(self._lines):
+        for ts, role, text in reversed(_segments(self._lines)):
+            line = f"{ts} [{role}] {text}"
             need = len(line) + (1 if selected else 0)
             if total + need > max_chars:
                 if not selected and need > max_chars:
-                    # 最近的行自己超限：截它的尾部，保证至少有内容
+                    # 最近的段自己超限：截它的尾部，保证至少有内容
                     selected.append(line[-max_chars:])
                 break
             selected.append(line)
             total += need
         selected.reverse()
-        return "\n".join(_strip_timestamp(line) for line in selected)
+        return "\n".join(selected)
+
+    def interviewer_query(self, max_chars: int = DEFAULT_QUERY_MAX_CHARS) -> str:
+        """取材分类与检索用的 query：取材起点以来面试官发言的拼接。
+
+        从取材起点（上一次 :meth:`reset_query_start`，没重置过时是会话
+        开头）开始，收集所有【面试官】的句子按时间序拼接，不含【我】的
+        话；超过 ``max_chars`` 时取尾部并按句子边界切，整句保留，
+        保留最新内容。
+
+        :param max_chars: 拼接结果的上限。
+        :returns: 取材 query，没有面试官发言时是空串。
+        """
+        texts: list[str] = []
+        for line in self._lines[self._query_start :]:
+            parsed = _parse_line(line)
+            if parsed is not None and parsed[0] == ROLE_INTERVIEWER:
+                texts.append(parsed[1])
+        return _tail_by_sentences("".join(texts), max_chars)
+
+    def reset_query_start(self) -> None:
+        """把取材起点移到当前行缓存末尾。
+
+        F11 提交发出后调用：下一次取材从这次提交之后落库的句子开始，
+        同一道题的面试官发言不会被下一轮重复取材。开新会话时起点归零。
+        """
+        self._query_start = len(self._lines)
 
     def latest_text(self, role: str | None = None) -> str:
         """取最后一条句子的正文，去掉时间戳、角色与问题记号。

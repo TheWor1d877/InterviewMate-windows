@@ -19,6 +19,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 
 from app.config import AppConfig, current_config, set_current_config
 from app.core.event_bus import EventBus
+from app.core.project_events import ProjectSnapshot
 from app.ui.app import InterviewMateApp
 from app.ui.layout import COMPACT_NAV_WIDTH, MainLayout
 from app.ui.panels.answer_panel import AnswerPanel
@@ -79,6 +80,9 @@ def _config_data(
     hotkey_values: dict[str, Any] = {
         "voice_toggle": "F8",
         "screenshot": "F7",
+        "project_mode": "F9",
+        "project_mic": "F10",
+        "project_send": "F11",
         "new_question": "ctrl+n",
         "cancel": "escape",
         "reanalyze": "F10",
@@ -438,7 +442,10 @@ async def test_project_mode_swaps_input_for_action_bar() -> None:
     """进入项目模式后输入框换成按钮条，快捷键提示换成项目模式那五项。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
-        app.project.toggle_project_mode()
+        app._apply_project_snapshot(ProjectSnapshot(  # noqa: SLF001
+            project_mode=True, context_view=False,
+            entries=[], partials={"question": "", "answer": ""}, context="",
+        ))
         await pilot.pause()
         await pilot.pause()
         assert app.query_one(QuestionInputPanel).display is False
@@ -447,7 +454,7 @@ async def test_project_mode_swaps_input_for_action_bar() -> None:
         for text in ("F9 退出项目", "F10 开始/结束采集", "F11 发送上一句", "F7 截图", "F3 来源"):
             assert text in hints
 
-        app.project.toggle_project_mode()
+        app._apply_project_snapshot(app._project.snapshot())  # noqa: SLF001
         await pilot.pause()
         assert app.query_one(QuestionInputPanel).display is True
         assert app.query_one("#project-bar").display is False
@@ -490,35 +497,31 @@ async def test_status_bar_renders_app_name_and_six_labels() -> None:
 
 
 async def test_status_bar_label_order_is_fixed() -> None:
-    """八个短标签的顺序是 RUNNING、AUDIO、ASR、DIFY、MODEL、TTFT、MODE、SESSION。"""
+    """六个短标签的顺序是 RUNNING、AUDIO、ASR、DIFY、MODEL、TTFT。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
         await pilot.pause()
         text = app.query_one(StatusBar).render()
-        labels = ("RUNNING", "AUDIO", "ASR", "DIFY", "MODEL", "TTFT", "MODE", "SESSION")
-        positions = [text.index(f"{label}=") for label in labels]
+        positions = [text.index(label) for label in
+                     ("RUNNING", "AUDIO", "ASR", "DIFY", "MODEL", "TTFT")]
         assert positions == sorted(positions)
-        assert STATUS_ORDER == (
-            "running", "audio", "asr", "dify", "model", "ttft", "mode", "session",
-        )
+        assert STATUS_ORDER == ("running", "audio", "asr", "dify", "model", "ttft")
         assert STATUS_LABELS["running"] == "RUNNING"
         assert STATUS_LABELS["audio"] == "AUDIO"
         assert STATUS_LABELS["asr"] == "ASR"
         assert STATUS_LABELS["dify"] == "DIFY"
         assert STATUS_LABELS["model"] == "MODEL"
         assert STATUS_LABELS["ttft"] == "TTFT"
-        assert STATUS_LABELS["mode"] == "MODE"
-        assert STATUS_LABELS["session"] == "SESSION"
 
 
 async def test_status_bar_default_text_matches_fixed_format() -> None:
-    """默认渲染文本就是冻结的固定格式：普通模式，没有会话。"""
+    """默认渲染文本就是冻结的固定格式。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app.query_one(StatusBar).render() == (
             "InterviewMate | RUNNING=stopped | AUDIO=off | ASR=idle | "
-            "DIFY=offline | MODEL=idle | TTFT=- | MODE=普通 | SESSION=-"
+            "DIFY=offline | MODEL=idle | TTFT=-"
         )
 
 
@@ -588,8 +591,6 @@ async def test_status_snapshot_matches_render() -> None:
             "dify": "offline",
             "model": "idle",
             "ttft": "88",
-            "mode": "普通",
-            "session": "-",
         }
         text = bar.render()
         for key, value in snapshot.items():
@@ -701,7 +702,7 @@ async def test_status_update_carries_hint_field() -> None:
 # ----------------------------------------------------------------------
 # 状态栏按宽度自适应
 # ----------------------------------------------------------------------
-async def test_status_bar_wide_width_shows_all_eight_items() -> None:
+async def test_status_bar_wide_width_shows_all_six_items() -> None:
     """宽度够时画到屏幕上的状态行与固定格式逐字一致。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test(size=(WIDE_WIDTH, 30)) as pilot:
@@ -709,7 +710,7 @@ async def test_status_bar_wide_width_shows_all_eight_items() -> None:
         bar = app.query_one(StatusBar)
         assert bar.render_line(0).text == (
             "InterviewMate | RUNNING=stopped | AUDIO=off | ASR=idle | "
-            "DIFY=offline | MODEL=idle | TTFT=- | MODE=普通 | SESSION=-"
+            "DIFY=offline | MODEL=idle | TTFT=-"
         )
 
 
@@ -886,6 +887,13 @@ async def test_hotkeys_follow_config() -> None:
         assert "q" not in app.hotkey_bindings
 
 
+async def test_reanalyze_hotkey_follows_config() -> None:
+    app = InterviewMateApp(config=make_config(hotkeys={"reanalyze": "f6"}))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app.hotkey_bindings["f6"] == "project_mic_toggle"
+
+
 async def test_binding_actions_have_methods() -> None:
     """每个绑定都对应一个 action_* 方法。"""
     app = InterviewMateApp(config=make_config())
@@ -905,6 +913,7 @@ async def test_non_quit_actions_are_callable() -> None:
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
         await pilot.pause()
+
         app.action_screenshot()
         app.action_new_question()
         app.action_cancel()
@@ -950,7 +959,7 @@ async def test_mark_global_hotkeys_active_stops_screenshot() -> None:
 
 
 async def test_global_hotkeys_mark_keeps_function_bindings() -> None:
-    """标记全局热键不改绑定，f7、f10 照旧在 hotkey_bindings 里。"""
+    """标记全局热键不改绑定，f7、f9、f10 照旧在 hotkey_bindings 里。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -960,12 +969,11 @@ async def test_global_hotkeys_mark_keeps_function_bindings() -> None:
         assert app.hotkey_bindings == before
         assert "f8" not in app.hotkey_bindings
         assert app.hotkey_bindings["f7"] == "screenshot"
+        assert app.hotkey_bindings["f9"] == "project_mode_toggle"
         assert app.hotkey_bindings["f10"] == "project_mic_toggle"
 
 
-async def test_acknowledge_action_does_not_write_hint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_acknowledge_action_does_not_write_hint(monkeypatch: pytest.MonkeyPatch) -> None:
     """动作确认只记日志，不覆盖状态提示。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:

@@ -85,9 +85,13 @@ class QuestionSession:
     # 回答里不能声称已经检索到项目资料，见《6-Dify检索与项目知识》故障降级一节。
     retrieval_missing: bool = False
     # 项目模式提交时注入的对话日志上下文（``DialogueLog.recent_text()`` 的
-    # 全文，含角色标注）。普通模式是空串，组装请求时不注入，
+    # 段落式全文，含角色标注与段时间戳）。普通模式是空串，组装请求时不注入，
     # 见《5-语音输入与流式ASR》项目模式一节。
     dialogue_context: str = ""
+    # 项目模式分类与检索共用的取材 query：上一次 F11 提交以来面试官
+    # 发言的拼接（``DialogueLog.interviewer_query()``）。普通模式是空串，
+    # 分类与检索仍用题面，见《5-语音输入与流式ASR》项目模式一节。
+    query_text: str = ""
 
 
 def normalize_text(text: str) -> str:

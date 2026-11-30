@@ -2,7 +2,7 @@
 
 覆盖 :func:`app.main.assemble_global_hotkeys` 的接线：
 
-- 提供者可用时 F8 按下开采集、松开停采集，F9 按下截图；
+- 提供者可用时 F8 按下开采集、松开停采集，F7 按下截图；
 - 按住期间的重复按下不再重复开采集，监听自己的去重照常生效；
 - 提供者不可用时不接管，界面标记不动，``running`` 为 False；
 - 语音键与截图键配成同一个键时只保留语音绑定；
@@ -178,8 +178,8 @@ def _assemble(
 # ----------------------------------------------------------------------
 # 提供者可用：F8 切换采集、F9 截图
 # ----------------------------------------------------------------------
-async def test_available_provider_wires_f8_press_release_and_f9_press() -> None:
-    """F8 按下开采集、松开停采集，F9 按下截图，重复按下不再重复开始。"""
+async def test_available_provider_wires_f8_press_release_and_f7_press() -> None:
+    """F8 按下开采集、松开停采集，F7 按下截图，重复按下不再重复开始。"""
     provider = FakeProvider()
     state = FakeState()
     ui = FakeApp()
@@ -205,8 +205,8 @@ async def test_available_provider_wires_f8_press_release_and_f9_press() -> None:
         provider.emit("f8", False)
         await _wait_until(lambda: state.stops == 1)
 
-        # F9 按下：截图
-        provider.emit("f9", True)
+        # F7 按下：截图
+        provider.emit("f7", True)
         await _wait_until(lambda: state.shots == 1)
 
         assert state.starts == 1
@@ -296,7 +296,7 @@ async def test_action_failure_is_logged_and_listener_survives() -> None:
             )
 
             # 监听没崩：再按一次照常分发
-            provider.emit("f9", True)
+            provider.emit("f7", True)
             await _wait_until(lambda: state.shots == 1)
             assert listener.running is True
         finally:
@@ -309,7 +309,7 @@ async def test_action_failure_is_logged_and_listener_survives() -> None:
     ]
     assert failed
     fields = failed[-1].fields  # type: ignore[attr-defined]
-    assert fields["key"] in {"f8", "f9"}
+    assert fields["key"] in {"f8", "f7"}
     assert fields["error"] == "RuntimeError"
 
 

@@ -11,6 +11,8 @@
 - 枚举回环前当前线程的 COM 被初始化，离开时配对释放；
 - 线程已按别的套间模型初始化（``RPC_E_CHANGED_MODE``）时不做配对释放，
   枚举照常进行；
+- soundcard 设备的 ``name`` 是惰性 COM 属性，排序时对它的访问必须留在
+  ``_com_apartment`` 里（warmup 环境检查先在主线程导入依赖包的场景）；
 - 默认扬声器探测与按 ID 找回环设备同样走初始化与配对释放；
 - 回环采集线程整个生命周期内初始化一次、退出时释放一次；
 - ``_com_apartment`` 中途抛错也配对释放；
@@ -22,9 +24,10 @@ from __future__ import annotations
 import sys
 import threading
 import wave as wave_module
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -173,6 +176,145 @@ def test_enumerate_loopbacks_keeps_com_when_thread_in_other_apartment(
     assert recorder.uninitialized == 0
 
 
+class _LazyComDevice:
+    """模拟真实 soundcard 设备：``name`` 是惰性 COM 属性。
+
+    真实 ``soundcard`` 的 ``name`` 每次访问都要重新 ``CoCreateInstance``，
+    线程没有初始化 COM 时报 ``Error 0x800401f0``。这里用 ``inside`` 标记
+    模拟：标记为假（等价于不在 ``_com_apartment`` 里）时抛同样的错误。
+    """
+
+    def __init__(self, device_id: str, name: str, inside: dict[str, bool]) -> None:
+        self.id = device_id
+        self.isloopback = True
+        self._name = name
+        self._inside = inside
+
+    @property
+    def name(self) -> str:
+        """访问即检查：不在 COM 套间里时抛 CO_E_NOTINITIALIZED 的模拟错误。"""
+        if not self._inside.get("inside"):
+            raise RuntimeError("Error 0x800401f0")
+        return self._name
+
+
+def _install_lazy_soundcard(
+    monkeypatch: pytest.MonkeyPatch,
+    inside: dict[str, bool],
+) -> ModuleType:
+    """装上惰性 name 设备的假 soundcard：排序与后续读取都要在套间里。"""
+    fake = ModuleType("soundcard")
+    fake.devices = [  # type: ignore[attr-defined]
+        _LazyComDevice("spk-b", "扬声器B", inside),
+        _LazyComDevice("spk-a", "扬声器A", inside),
+    ]
+
+    def all_microphones(include_loopback: bool = False) -> list[Any]:
+        if not include_loopback:
+            return []
+        return list(fake.devices)  # type: ignore[attr-defined]
+
+    fake.all_microphones = all_microphones  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "soundcard", fake)
+    return fake
+
+
+def test_enumerate_loopbacks_reads_lazy_names_inside_com_apartment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """排序时对惰性 name 的访问必须留在 _com_apartment 生命周期内。
+
+    warmup 的环境检查先在主线程导入全部依赖包，soundcard 导入期的 COM
+    初始化留在主线程上；随后枚举放到工作线程里跑，靠 ``_com_apartment``
+    初始化线程 COM 并配对释放。``name`` 是惰性 COM 属性，离开套间再访问
+    就报 ``Error 0x800401f0``，所以过滤与排序都要在套间内完成。
+    """
+    inside: dict[str, bool] = {"inside": False}
+    original_apartment = audio_module._com_apartment
+
+    @contextmanager
+    def tracking_apartment() -> Iterator[None]:
+        inside["inside"] = True
+        try:
+            yield
+        finally:
+            inside["inside"] = False
+
+    monkeypatch.setattr(audio_module, "_com_apartment", tracking_apartment)
+    _install_lazy_soundcard(monkeypatch, inside)
+
+    try:
+        entries = WasapiAudioBackend()._enumerate_loopbacks()
+    finally:
+        audio_module._com_apartment = original_apartment
+
+    # 排序按惰性 name 生效：扬声器A（spk-a）排在扬声器B（spk-b）前面。
+    # 断言用 id（存储属性）取值，套间已退出后不能再碰惰性 name。
+    assert [device.id for _, device in entries] == ["spk-a", "spk-b"]
+    assert inside["inside"] is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="只覆盖 Windows 的 ole32 路径")
+def test_enumerate_loopbacks_survives_fresh_thread_without_com(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """全新枚举线程（soundcard 已在别的线程导入）也能完成惰性 name 访问。
+
+    用真实 ``ole32`` 检查 name 访问时线程的 COM 状态：当前线程已经初始化
+    过 STA（在 ``_com_apartment`` 里）时 ``CoInitializeEx`` 返回 S_FALSE，
+    返回 S_OK 说明调用前线程 COM 未初始化——就是套间外访问，模拟
+    ``CoCreateInstance`` 报 ``Error 0x800401f0``。
+    """
+    fake = ModuleType("soundcard")
+
+    def _require_active_apartment(device_id: str) -> str:
+        import ctypes
+
+        ole32 = ctypes.WinDLL("ole32")
+        hr = int(ole32.CoInitializeEx(None, 0x2))
+        if hr == 0:  # S_OK：这次调用之前线程 COM 是未初始化状态
+            ole32.CoUninitialize()
+            raise RuntimeError("Error 0x800401f0")
+        if hr == 1:  # S_FALSE：同名间模型叠加的引用，配对释放自己的这次
+            ole32.CoUninitialize()
+        return f"设备{device_id}"
+
+    def all_microphones(include_loopback: bool = False) -> list[Any]:
+        if not include_loopback:
+            return []
+
+        def device(device_id: str) -> Any:
+            class LazyDevice:
+                id = device_id
+                isloopback = True
+
+                @property
+                def name(self) -> str:
+                    return _require_active_apartment(device_id)
+
+            return LazyDevice()
+
+        return [device("spk-a"), device("spk-b")]
+
+    fake.all_microphones = all_microphones  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "soundcard", fake)
+
+    box: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            box["entries"] = WasapiAudioBackend()._enumerate_loopbacks()
+        except BaseException as exc:  # noqa: BLE001 - 原样回传给主线程断言
+            box["error"] = exc
+
+    thread = threading.Thread(target=target, name="im-test-loopback")
+    thread.start()
+    thread.join(5.0)
+    assert not thread.is_alive(), "枚举线程卡住了"
+    assert "error" not in box, f"枚举线程里炸了：{box.get('error')}"
+    assert len(box["entries"]) == 2
+
+
 def test_default_loopback_id_initializes_com(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -250,6 +392,76 @@ def test_com_apartment_releases_on_error(
 
     assert recorder.initialized == 1
     assert recorder.uninitialized == 1
+
+
+def test_list_devices_materializes_lazy_fields_inside_apartment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """list_devices 构造 AudioDevice 前重新进套间读回环设备属性。
+
+    普通模式 F8 的采集线程池线程不是导入 soundcard 的线程：
+    ``_enumerate_loopbacks`` 的套间退出后，构造循环再读 ``name`` 会报
+    ``Error 0x800401f0``（真机日志 ``audio.capture.start_failed``，
+    采集在选设备这一步失败）。修复后属性读取重新进 ``_com_apartment``。
+    """
+    fake = ModuleType("soundcard")
+
+    def _require_active_apartment(device_id: str) -> str:
+        import ctypes
+
+        ole32 = ctypes.WinDLL("ole32")
+        hr = int(ole32.CoInitializeEx(None, 0x2))
+        if hr == 0:  # S_OK：这次调用之前线程 COM 是未初始化状态
+            ole32.CoUninitialize()
+            raise RuntimeError("Error 0x800401f0")
+        if hr == 1:  # S_FALSE：同名间模型叠加的引用，配对释放自己的这次
+            ole32.CoUninitialize()
+        return f"扬声器{device_id[-1].upper()}"
+
+    def all_microphones(include_loopback: bool = False) -> list[Any]:
+        if not include_loopback:
+            return []
+
+        def device(device_id: str) -> Any:
+            class LazyDevice:
+                id = device_id
+                isloopback = True
+
+                @property
+                def name(self) -> str:
+                    return _require_active_apartment(device_id)
+
+            return LazyDevice()
+
+        return [device("spk-a"), device("spk-b")]
+
+    fake.all_microphones = all_microphones  # type: ignore[attr-defined]
+    fake.default_speaker = lambda: SimpleNamespace(id="spk-a")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "soundcard", fake)
+
+    fake_sd = ModuleType("sounddevice")
+    fake_sd.query_devices = lambda *args, **kwargs: []  # type: ignore[attr-defined]
+    fake_sd.default = SimpleNamespace(device=(-1, -1))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    box: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            box["devices"] = WasapiAudioBackend().list_devices()
+        except BaseException as exc:  # noqa: BLE001 - 原样回传给主线程断言
+            box["error"] = exc
+
+    thread = threading.Thread(target=target, name="im-test-list-devices")
+    thread.start()
+    thread.join(5.0)
+    assert not thread.is_alive(), "设备枚举线程卡住了"
+    assert "error" not in box, f"设备枚举线程里炸了：{box.get('error')}"
+    devices = box["devices"]
+    assert [item.name for item in devices] == ["扬声器A（回环）", "扬声器B（回环）"]
+    assert all(item.is_loopback and item.is_input for item in devices)
+    # 默认扬声器端点（spk-a）对应的回环设备标默认
+    assert [item.is_default for item in devices] == [True, False]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="只覆盖 Windows 的 ole32 路径")

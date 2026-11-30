@@ -30,6 +30,18 @@ WASAPI loopback 走共享模式，``soundcard`` 以共享模式打开端点并�
 跑，线程里必须先用 :func:`_com_apartment` 初始化 COM，离开时配对释放；
 不初始化的话 ``CoCreateInstance`` 返回 ``CO_E_NOTINITIALIZED``
 （0x800401f0），回环设备一枚都枚不到。
+
+soundcard 设备的 ``name`` 属性是惰性 COM 调用（每次访问重新
+``CoCreateInstance``），离开 :func:`_com_apartment` 之后访问同样会报
+0x800401f0：``warmup`` 在主进程未运行时的环境检查先在主线程导入全部依赖
+包，soundcard 导入期的 COM 初始化留在主线程上，随后枚举线程里套间退出
+再排序就会炸，所以对设备属性的读取全部留在套间内完成。
+
+同理，:meth:`WasapiAudioBackend.list_devices` 构造 :class:`AudioDevice`
+时对回环设备的 ``name`` / ``id`` / ``samplerate`` / ``channels`` 的读取
+也要重新进套间：普通模式 F8 的采集线程池线程不是导入 soundcard 的线程，
+枚举套间退出后再读惰性属性会报 ``CO_E_NOTINITIALIZED``（0x800401f0），
+采集就在选设备这一步失败（``audio.capture.start_failed``）。
 """
 
 from __future__ import annotations
@@ -477,9 +489,33 @@ class WasapiAudioBackend:
                 level="WARNING",
             )
             return []
+        loopbacks: list[Any] = []
         try:
             with _com_apartment():
                 candidates = list(sc.all_microphones(include_loopback=True))
+                for device in candidates:
+                    try:
+                        if not bool(getattr(device, "isloopback", False)):
+                            continue
+                    except Exception:
+                        continue
+                    loopbacks.append(device)
+                # soundcard 的 name 是惰性 COM 属性，每次访问都要重新
+                # CoCreateInstance，排序必须留在套间里做：soundcard 已在别的
+                # 线程导入时（warmup 环境检查先在主线程导入依赖包），导入期的
+                # COM 初始化留在那个线程上，本线程离开 _com_apartment 后再
+                # 访问 name 会报 CO_E_NOTINITIALIZED（0x800401f0）。
+                loopbacks.sort(
+                    key=lambda device: (
+                        str(getattr(device, "name", "")),
+                        str(getattr(device, "id", "")),
+                    )
+                )
+                # 设备编号到 WASAPI ID 的对应关系在套间内物化成纯字符串，
+                # 套间外不再访问 soundcard 设备对象
+                loopback_ids = [
+                    str(getattr(device, "id", "")) for device in loopbacks
+                ]
         except Exception as exc:
             log_event(
                 "audio.loopback.enumerate_failed",
@@ -487,26 +523,12 @@ class WasapiAudioBackend:
                 level="WARNING",
             )
             return []
-        loopbacks: list[Any] = []
-        for device in candidates:
-            try:
-                if not bool(getattr(device, "isloopback", False)):
-                    continue
-            except Exception:
-                continue
-            loopbacks.append(device)
-        loopbacks.sort(
-            key=lambda device: (
-                str(getattr(device, "name", "")),
-                str(getattr(device, "id", "")),
-            )
-        )
         entries = [(_loopback_index(position), device) for position, device in enumerate(loopbacks)]
         with self._loopback_lock:
             self._loopback_ids = {
-                index: str(getattr(device, "id", ""))
-                for index, device in entries
-                if str(getattr(device, "id", ""))
+                _loopback_index(position): device_id
+                for position, device_id in enumerate(loopback_ids)
+                if device_id
             }
         return entries
 
@@ -622,17 +644,32 @@ class WasapiAudioBackend:
                     is_default=default_input is not None and index == default_input,
                 )
             )
-        for index, device in loopbacks:
-            name = str(getattr(device, "name", ""))
-            device_id = str(getattr(device, "id", ""))
+        # 回环设备的 name / id / samplerate / channels 都是惰性 COM 属性：
+        # _enumerate_loopbacks 的套间已退出，而本线程（采集线程池或
+        # 环境检查线程）通常不是导入 soundcard 的线程，套间外直接读
+        # 会报 CO_E_NOTINITIALIZED（0x800401f0），普通模式 F8 的采集
+        # 就在选设备这一步失败。重新进套间把属性物化成纯数据，
+        # AudioDevice 的构造只读物化结果。
+        with _com_apartment():
+            loopback_rows = [
+                (
+                    index,
+                    str(getattr(device, "name", "")),
+                    str(getattr(device, "id", "")),
+                    _loopback_native_rate(device),
+                    min(_device_channels(device), _MAX_STREAM_CHANNELS),
+                )
+                for index, device in loopbacks
+            ]
+        for index, name, device_id, native_rate, stream_channels in loopback_rows:
             result.append(
                 AudioDevice(
                     name=f"{name}{_LOOPBACK_NAME_SUFFIX}",
                     index=index,
                     is_input=True,
                     is_loopback=True,
-                    default_samplerate=_loopback_native_rate(device),
-                    channels=min(_device_channels(device), _MAX_STREAM_CHANNELS),
+                    default_samplerate=native_rate,
+                    channels=stream_channels,
                     is_default=bool(default_loopback_id)
                     and device_id == default_loopback_id,
                 )

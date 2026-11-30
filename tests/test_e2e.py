@@ -618,5 +618,5 @@ async def test_socket_screenshot_shows_question_header(
         await _wait_for_generation(app, pilot)
 
         assert payload["captured"] is True
-        assert app.query_one(QuestionHeader).question == "截图提问"
+        assert app.query_one(QuestionHeader).question == "截图提问（默认代码题）"
         assert app.answer_panel.plain_text().strip()

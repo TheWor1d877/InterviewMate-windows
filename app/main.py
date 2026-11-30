@@ -44,7 +44,7 @@ M7 起三种输入汇到一条路：:func:`build_input_router` 造输入路由�
 FunASR 引擎实例，采集走平台 WASAPI 后端），对话日志全文作为上下文视图的
 数据源挂到界面。socket 的十二个动作由分发器统一分发：``project-mode-toggle``
 只切换项目模式并预加载两路引擎，``project-mic-toggle`` 只启停两路采集，
-``project-send-question`` 取对话日志最后一句连同挂着的截图一起提交，
+    ``project-send-question`` 把对话上下文整体连同挂着的截图一起提交，
 ``context-view-toggle`` 切换上下文视图，``context-clear`` 封存当前对话日志
 并重开一轮。项目模式里 F7 只把截图挂到待发送项，由 F11 一起提交；F8 已退役。
 提交时把对话日志 ``recent_text()`` 作为 ``dialogue_context`` 传给问题管理器，
@@ -679,7 +679,7 @@ class MainState:
                 return {"result": "unavailable", "action": action}
             chain = self._project_chain
             was_running = chain.core.is_running()
-            result = await chain.send_last_question()
+            result = await chain.send_context()
             if was_running:
                 # F11 在采集中会先停采集，状态栏跟着回到 off 与 ready
                 self.audio_on = False
@@ -919,7 +919,7 @@ class MainState:
         按住路径不走去抖：按键重复时靠 ``is_running`` 判断，
         不会在按住期间反复开流。
 
-        项目模式里 F8 已退役：收题改由 F10 启停本题采集、F11 发送最后一句，
+        项目模式里 F8 已退役：收题改由 F10 启停采集、F11 整体提交对话上下文，
         这里只返回忽略结果，见《5-语音输入与流式ASR》项目模式一节。
 
         :returns: 动作结果，字段有 ``audio``、``asr``、``result``、``text`` 与 ``note``。
@@ -971,7 +971,7 @@ class MainState:
         没在采集时是空操作，直接返回忽略结果，不碰采集器；
         停止时的结果处理与切换路径共用 :meth:`_apply_voice_result`。
 
-        项目模式运行中 F8 已退役：收题改由 F10 启停本题采集、F11 发送最后一句，
+        项目模式运行中 F8 已退役：收题改由 F10 启停采集、F11 整体提交对话上下文，
         这里只返回忽略结果，见《5-语音输入与流式ASR》项目模式一节。
 
         :returns: 动作结果，字段有 ``audio``、``asr``、``result``、``text`` 与 ``note``。
@@ -1358,7 +1358,7 @@ class MainState:
                 "detail": probe.detail,
                 "note": "界面还没起来，只做能力检查，不落盘存图",
             }
-        # 项目模式下截图一律挂到待发送项，由 F11 连同最后一句一起提交，
+        # 项目模式下截图一律挂到待发送项，由 F11 连同上下文一起提交，
         # 见《4-截图输入与多模态》截图流程一节
         chain = self._project_chain
         if chain is not None and self._project.snapshot().project_mode:
@@ -1465,9 +1465,9 @@ def build_handlers(state: MainState) -> dict[str, Callable[[Request], Any]]:
         return await state.project_action(ACTION_PROJECT_MIC_TOGGLE)
 
     async def handle_project_send_question(request: Request) -> dict[str, Any]:
-        """项目模式 F11：把对话日志最后一句连同挂着的截图一起提交。
+        """项目模式 F11：把对话上下文整体连同挂着的截图一起提交。
 
-        AHK 的 F11 走这个动作，采集中会先停采集再取句。
+        AHK 的 F11 走这个动作，采集中会先停采集再提交。
         """
         return await state.project_action(ACTION_PROJECT_SEND_QUESTION)
 
@@ -1849,8 +1849,8 @@ def assemble_global_hotkeys(
     按下开始采集，松开停止并提交最终文本；F7 按一次截屏。界面被标记之后
     自己的截图动作会短路（F8 不在界面绑定），同一次按键不会处理两遍，
     见《5-语音输入与流式ASR》F8 交互一节。F9/F10/F11 是项目模式的
-    project-mode-toggle / context-view-toggle / context-clear，由 socket
-    的动作分发处理，不在全局热键监听里绑。
+    project-mode-toggle / project-mic-toggle / project-send-question，由
+    socket 的动作分发处理，不在全局热键监听里绑。
 
     键名取配置里的 ``hotkeys.voice_toggle`` 与 ``hotkeys.screenshot``，
     归一成小写后作为绑定表的键。两项配成同一个键属于配置写错：
@@ -2262,50 +2262,54 @@ class ProjectChain:
         self.question_image = ""
         return image
 
-    async def submit_question(self, question: str) -> None:
-        """用捕获问题与最近对话上下文提交，挂着的截图随文字一起提交。"""
+    async def submit_context(self, query: str = "") -> None:
+        """把对话上下文整体提交，挂着的截图随上下文一起提交。
+
+        项目模式 F11 的提交入口：没有单独的问题文本，模型结合上下文
+        自行判断要回答什么，见 :meth:`send_context`。
+        ``query`` 是面试官最近发言的取材文本，供分类与检索使用，
+        空串表示没有可取材的发言。
+
+        :param query: 取材 query，分类与检索输入用。
+        """
         image = self.take_question_image()
-        text = question.strip()
-        if not text and not image:
-            return
         self.refresh_context()
-        if text:
-            _show_question(self.app, text)
-        else:
+        if not self.context and not image:
+            return
+        if query:
+            _show_question(self.app, query)
+        elif image:
             _show_screenshot_question(self.app)
         await self.manager.submit_text(
-            text,
+            "",
             image_data_url=image or None,
             dialogue_context=self.context,
+            query_text=query or None,
         )
 
-    async def send_last_question(self) -> dict[str, Any]:
-        """F11：把对话日志里最后一句正文标记成问题并立即提交。
+    async def send_context(self) -> dict[str, Any]:
+        """F11：把对话上下文整体提交并重置取材起点。
 
-        不限定角色，面试官或我自己的话都算。还在采集时先停采集并冲刷，
-        再取最后一句，冲刷出的尾部句子才落得进日志。最后一句已经带问题
-        记号就不再补一行；只有图没有文字时按纯截图提交。提交成功后清掉
-        提示位。
+        不再提取单句问题：项目模式的 user 消息放渲染后的段落式上下文，
+        附说明句让模型结合上下文判断最后一段是不是问题。还在采集时
+        先停采集并冲刷，冲刷出的尾部句子才落得进日志。提交发出后重置
+        取材起点，下一轮 F11 从新起点累计面试官发言；只有图没有上下文
+        时按纯截图提交。提交发出后清掉提示位。
 
-        :returns: 动作结果，``result`` 取 ``ok`` 或 ``unavailable``。
+        :returns: 动作结果，``result`` 取 ``ok`` 或 ``unavailable``；
+            ``text`` 是本次取材的面试官发言拼接。
         """
         if self.core.is_running():
             await self.core.stop()
-        text = self.dialogue_log.latest_text()
-        role = self.dialogue_log.latest_role()
-        if not text:
-            if not self.question_image:
-                return {"result": "unavailable", "text": "", "source": "log"}
-            await self.submit_question("")
-            self.ui.clear_pending_image()
-            await self._publish_hint("")
-            return {"result": "ok", "text": "", "source": "log"}
-        if not self.dialogue_log.latest_is_question():
-            self.dialogue_log.mark_question(text, role=role or ROLE_INTERVIEWER)
-        await self.submit_question(text)
+        query = self.dialogue_log.interviewer_query()
+        self.refresh_context()
+        if not self.context and not self.question_image:
+            return {"result": "unavailable", "text": "", "source": "log"}
+        await self.submit_context(query)
+        self.dialogue_log.reset_query_start()
         self.ui.clear_pending_image()
         await self._publish_hint("")
-        return {"result": "ok", "text": text, "source": "log"}
+        return {"result": "ok", "text": query, "source": "log"}
 
     async def _publish_hint(self, hint: str) -> None:
         """写状态栏提示位，界面没有入口时只记日志。"""
@@ -2639,7 +2643,7 @@ def assemble_project(
     core: DualStreamProjectController | None = None,
     dialogue_log: DialogueLog | None = None,
 ) -> ProjectChain:
-    """装配 M4 双流核心、M5 状态与问题提交（F9 进模式、F10 启停采集、F11 发最后一句）。
+    """装配 M4 双流核心、M5 状态与问题提交（F9 进模式、F10 启停采集、F11 整体提交上下文）。
 
     两路各自一个独立的 FunASR 引擎实例（流式模型内部有 cache 状态，两路混喂同一
     实例会串流），采集走平台音频后端；部分结果与定稿句经事件总线发给界面的
@@ -2754,7 +2758,7 @@ def _show_question(app: Any, text: str) -> None:
 def _show_screenshot_question(app: Any) -> None:
     """只有截图、没有题面时把截图题面显示到右栏顶部。
 
-    项目模式里没有最后一句可发、只挂着图时，按纯截图提交，
+    项目模式里没有上下文可发、只挂着图时，按纯截图提交，
     题面走界面这侧的截图入口，见《4-截图输入与多模态》截图流程一节。
     界面没有这个方法时只记日志，不抛异常，也不让提交失败。
 
@@ -3155,7 +3159,7 @@ async def run_main(config: AppConfig) -> int:
         state.set_screenshot_manager(screenshot_manager)
         # 手工输入回车也走路由器
         app.attach_input_router(router)
-        # 项目模式：F9 进模式只预加载两路引擎，F10 启停采集，F11 发最后一句，
+        # 项目模式：F9 进模式只预加载两路引擎，F10 启停采集，F11 整体提交上下文，
         # 见《5-语音输入与流式ASR》项目模式一节
         assemble_project(
             config, app, manager, state=state, bus=bus, refiner=refiner

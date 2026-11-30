@@ -164,8 +164,8 @@ async def test_wide_terminal_title_is_truncated_to_panel_width() -> None:
 # ----------------------------------------------------------------------
 # 右侧「关键回答内容」
 # ----------------------------------------------------------------------
-async def test_append_item_renders_keyword_and_sentence_on_separate_lines() -> None:
-    """append_item 让小标题独占一行，正文另起一行。"""
+async def test_append_item_renders_keyword_and_sentence_on_one_line() -> None:
+    """append_item 把关键词与句子渲染成同一行的「关键点：正文」。"""
     app = InterviewMateApp(config=make_config())
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -173,8 +173,7 @@ async def test_append_item_renders_keyword_and_sentence_on_separate_lines() -> N
         answer.append_item("s1", "RAII", "通过对象生命周期自动管理资源。")
         await pilot.pause()
         lines = answer.plain_text().splitlines()
-        assert lines[0] == "RAII"
-        assert lines[1] == "通过对象生命周期自动管理资源。"
+        assert lines[0] == "RAII：通过对象生命周期自动管理资源。"
 
 
 async def test_answer_panel_scrolls_with_mouse_wheel() -> None:
@@ -203,6 +202,24 @@ async def test_append_item_keeps_model_output_order() -> None:
         await pilot.pause()
         text = answer.plain_text()
         assert text.index("第一点") < text.index("第二点")
+
+
+async def test_section_titles_have_blank_lines_between_them() -> None:
+    """简答题每个小节标题独占一行，标题之间及正文之间留空行。"""
+    app = InterviewMateApp(config=make_config())
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        answer = app.query_one(AnswerPanel)
+        answer.show_sections(_sections())
+        answer.append_item("s1", "定义", "快速排序是一种分治排序算法。")
+        answer.append_item("s2", "步骤", "先选基准，再递归处理两侧。")
+        await pilot.pause()
+        lines = answer.plain_text().splitlines()
+        title_one = lines.index("基本原理")
+        title_two = lines.index("实现机制")
+        assert lines[title_one + 1] == ""
+        assert lines[title_two - 1] == ""
+        assert lines[title_two + 1] == ""
 
 
 async def test_append_fallback_appends_text() -> None:
@@ -433,6 +450,23 @@ async def test_append_hint_appends_hint() -> None:
         assert text.index("复杂度分析") < text.index("假设输入规模为 1e5")
 
 
+async def test_multiline_approach_hint_is_not_truncated() -> None:
+    """思路提示保留换行；窄面板按行截断，不因 Text.truncate 丢掉后续行。"""
+    app = InterviewMateApp(config=make_config())
+    async with app.run_test(size=(NARROW_WIDTH, 24)) as pilot:
+        await pilot.pause()
+        answer = app.query_one(AnswerPanel)
+        answer.show_steps(
+            [{"id": "p1", "title": "递归划分", "hint": "选择基准元素。\n左右分别递归处理。"}]
+        )
+        answer.append_code("int x = 1;\n")
+        await pilot.pause()
+        text = answer.plain_text()
+        assert "选择基准元素。" in text
+        assert "左右分别递归处理。" in text
+        assert text.index("选择基准元素。") < text.index("左右分别递归处理。")
+
+
 async def test_narrow_terminal_compacts_steps() -> None:
     """窄终端下解题阶梯收成紧凑导航，标题与提示都不显示。"""
     app = InterviewMateApp(config=make_config())
@@ -473,7 +507,7 @@ async def test_code_view_shows_approach_above_code() -> None:
         await pilot.pause()
         text = answer.plain_text()
         assert "思路" in text
-        assert "1. 理解题意：明确状态和约束" in text
+        assert "1. 理解题意\n明确状态和约束" in text
         assert text.index("理解题意") < text.index("int x = 1;")
         assert "int x = 1;" in text
 

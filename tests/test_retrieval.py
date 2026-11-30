@@ -39,8 +39,8 @@ _BASE_URL = "https://dify.example.com/v1"
 _DATASET_ID = "ds-42"
 _API_KEY = "dataset-test-key"
 
-# 《接口契约》Dify 检索请求体一节：query 最长 250 字符
-_MAX_QUERY = 250
+# 《接口契约》Dify 检索请求体一节：query 最长 500 字符
+_MAX_QUERY = 500
 
 
 class _FakeTransport:
@@ -183,16 +183,19 @@ async def test_auth_header_carries_api_key() -> None:
 
 
 async def test_long_query_truncated_within_limit(log_lines: _ListHandler) -> None:
-    """查询超长时客户端截断，发出去的请求体在限制之内。"""
+    """查询超长时客户端截断并保留尾部，发出去的请求体在限制之内。"""
     transport = _FakeTransport(TransportResponse(200, _ok_body([])))
     retriever = _make_retriever(transport)
-    query = "项" * 500
+    query = "开头内容" + "项" * 600 + "结尾内容"
 
     await retriever.retrieve(query)
 
     sent = transport.calls[0]["payload"]["query"]
     assert len(sent) == _MAX_QUERY
     assert len(sent) <= _MAX_QUERY
+    # 超长保留尾部：最新内容在尾部，开头被截掉
+    assert sent.endswith("结尾内容")
+    assert "开头内容" not in sent
     assert any("已在客户端截断" in line for line in log_lines.lines)
 
 
@@ -202,7 +205,7 @@ async def test_query_too_long_without_truncation_raises() -> None:
     retriever = _make_retriever(transport, truncate_query=False)
 
     with pytest.raises(DifyQueryTooLongError) as excinfo:
-        await retriever.retrieve("项" * 500)
+        await retriever.retrieve("项" * 600)
 
     assert excinfo.value.code == "E_DIFY_QUERY_TOO_LONG"
     assert transport.calls == []

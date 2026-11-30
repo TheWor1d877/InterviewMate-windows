@@ -1,9 +1,10 @@
 """项目模式对话日志的测试。
 
 覆盖：会话文件创建与命名、追加格式、角色校验、空句忽略、换行压平、
-问题记号、recent_text 的顺序与行边界截断、上下文去时间戳、latest_text 取
-最后一句、latest_role、full_text、clear 封存重开、未开会话时 append 自动开
-会话、同秒重开的文件名去重。
+问题记号、recent_text 按发言段合并与段时间戳、段边界截断、
+interviewer_query 取材（只含面试官、提交后重置、尾部句子边界截断）、
+latest_text 取最后一句、latest_role、full_text、clear 封存重开、
+未开会话时 append 自动开会话、同秒重开的文件名去重。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from app.dialogue.dialogue_log import (
     ROLE_INTERVIEWER,
     ROLE_SELF,
     DialogueLog,
+    _tail_by_sentences,
 )
 
 # 会话 ID 的取值形状：YYYYMMDD-HHMMSS，同秒重开时再加 -N 序号
@@ -25,6 +27,9 @@ SESSION_ID_PATTERN = re.compile(r"^\d{8}-\d{6}(?:-\d+)?$")
 
 # 行格式：{HH:MM:SS} [{角色}] {句子}
 SENTENCE_LINE_PATTERN = re.compile(r"^\d{2}:\d{2}:\d{2} \[(.+?)\] (.+)$")
+
+# 段落行格式：{HH:MM:SS} [{角色}] {段正文}，recent_text 的上下文格式
+SEGMENT_LINE_PATTERN = re.compile(r"^\d{2}:\d{2}:\d{2} \[(.+?)\] (.+)$")
 
 
 def _make_log(tmp_path: Path) -> DialogueLog:
@@ -37,10 +42,6 @@ def _session_files(log: DialogueLog) -> list[Path]:
     assert log.session_path is not None
     return sorted(log._log_dir.glob("*.md"))  # noqa: SLF001 - 测试读内部目录
 
-
-def _strip_timestamp(line: str) -> str:
-    """去掉行首的 ``{HH:MM:SS} ``，与 recent_text 的上下文格式对齐。"""
-    return re.sub(r"^\d{2}:\d{2}:\d{2} ", "", line)
 
 
 def test_start_session_creates_file_and_returns_id(tmp_path: Path) -> None:
@@ -150,59 +151,70 @@ def test_mark_question_ignores_blank(tmp_path: Path) -> None:
 
 
 def test_recent_text_returns_all_within_limit(tmp_path: Path) -> None:
-    """上限足够大时 recent_text 返回全部内容，顺序不变。"""
+    """上限足够大时 recent_text 返回全部内容，按发言段合并、顺序不变。"""
     log = _make_log(tmp_path)
     log.start_session()
     log.append(ROLE_SELF, "第一句")
     log.append(ROLE_INTERVIEWER, "第二句")
     log.append(ROLE_SELF, "第三句")
 
-    expected = [_strip_timestamp(line) for line in log.full_text.splitlines()]
-    assert log.recent_text(8000) == "\n".join(expected)
+    recent = log.recent_text(8000)
+
+    lines = recent.splitlines()
+    assert len(lines) == 3
+    assert all(SEGMENT_LINE_PATTERN.match(line) for line in lines)
+    assert lines[0].endswith("[我] 第一句")
+    assert lines[1].endswith("[面试官] 第二句")
+    assert lines[2].endswith("[我] 第三句")
 
 
-def test_recent_text_strips_timestamps_keeps_role_and_marker(
-    tmp_path: Path,
-) -> None:
-    """上下文不带时间戳，``[角色]`` 与 ``**[问题]**`` 保留，文件里仍带时间戳。"""
+def test_recent_text_merges_segments_and_strips_marker(tmp_path: Path) -> None:
+    """同角色连续句子合并成段，问题记号剥掉，日志文件仍逐句带时间戳。"""
     log = _make_log(tmp_path)
     log.start_session()
     log.append(ROLE_INTERVIEWER, "第一句面试官的话。")
+    log.append(ROLE_INTERVIEWER, "第二句面试官的话。")
     log.append(ROLE_SELF, "我的回答。")
     log.mark_question("什么是闭包？")
 
     recent = log.recent_text(8000)
 
-    assert not re.search(r"\d{2}:\d{2}:\d{2}", recent)
-    assert f"[{ROLE_INTERVIEWER}] 第一句面试官的话。" in recent
-    assert f"[{ROLE_SELF}] 我的回答。" in recent
-    assert f"[{ROLE_INTERVIEWER}] {QUESTION_MARK_PREFIX} 什么是闭包？" in recent
+    lines = recent.splitlines()
+    assert len(lines) == 3
+    assert lines[0].endswith("[面试官] 第一句面试官的话。第二句面试官的话。")
+    assert lines[1].endswith("[我] 我的回答。")
+    assert lines[2].endswith("[面试官] 什么是闭包？")
+    assert "**[问题]**" not in recent
+    # 日志文件仍逐句落库，每行带时间戳，行格式不变
+    file_lines = log.full_text.splitlines()
+    assert len(file_lines) == 4
+    assert all(SENTENCE_LINE_PATTERN.match(line) for line in file_lines)
     path = log.session_path
     assert path is not None
-    file_lines = path.read_text(encoding="utf-8").splitlines()[1:]
-    assert all(SENTENCE_LINE_PATTERN.match(line) for line in file_lines)
+    stored = path.read_text(encoding="utf-8").splitlines()[1:]
+    assert stored == file_lines
 
 
-def test_recent_text_truncates_on_line_boundary(tmp_path: Path) -> None:
-    """上限不够时从尾部往前收完整的行，行边界对齐、顺序不变。"""
+def test_recent_text_truncates_on_segment_boundary(tmp_path: Path) -> None:
+    """上限不够时从尾部往前收完整的段，段边界对齐、顺序不变。"""
     log = _make_log(tmp_path)
     log.start_session()
     log.append(ROLE_SELF, "一" * 10)
     log.append(ROLE_INTERVIEWER, "二" * 8)
     log.append(ROLE_SELF, "三" * 6)
 
-    stored = [_strip_timestamp(line) for line in log.full_text.splitlines()]
-    # 上限按行缓存算，比全文少一个字符：最早的那行装不下，其余的都要装下
-    recent = log.recent_text(len(log.full_text) - 1)
+    # 三个角色交替，各自成段：行长度 = 9(时间戳+空格) + 角色标签 + 正文
+    recent = log.recent_text(66)
 
-    assert recent == "\n".join(stored[1:])
-    assert len(recent) <= len(log.full_text) - 1
-    # 上限回到全文长度时三行都收进来
-    assert log.recent_text(len(log.full_text)) == "\n".join(stored)
+    lines = recent.splitlines()
+    assert len(lines) == 2
+    assert lines[0].endswith("[面试官] " + "二" * 8)
+    assert lines[1].endswith("[我] " + "三" * 6)
+    assert len(recent) <= 66
 
 
-def test_recent_text_single_oversized_line_tail(tmp_path: Path) -> None:
-    """最近一行自己超限时截它的尾部，保证至少有内容。"""
+def test_recent_text_single_oversized_segment_tail(tmp_path: Path) -> None:
+    """最近一段自己超限时截它的尾部，保证至少有内容。"""
     log = _make_log(tmp_path)
     log.start_session()
     long_text = "字" * 300
@@ -222,6 +234,133 @@ def test_recent_text_empty_or_zero_limit(tmp_path: Path) -> None:
     log.append(ROLE_SELF, "有内容")
     assert log.recent_text(0) == ""
     assert log.recent_text(-1) == ""
+
+
+def test_recent_text_merges_consecutive_same_role(tmp_path: Path) -> None:
+    """同一个人连续说的话合并成一个条目：一个角色标签、一段正文。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "第一句。")
+    log.append(ROLE_INTERVIEWER, "第二句。")
+    log.append(ROLE_INTERVIEWER, "第三句。")
+
+    recent = log.recent_text(8000)
+
+    lines = recent.splitlines()
+    assert len(lines) == 1
+    assert lines[0].endswith("[面试官] 第一句。第二句。第三句。")
+
+
+def test_recent_text_new_segment_on_role_switch(tmp_path: Path) -> None:
+    """角色切换才开新段：交替发言各自成段。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "面试官问。")
+    log.append(ROLE_SELF, "我答。")
+    log.append(ROLE_INTERVIEWER, "面试官再问。")
+
+    recent = log.recent_text(8000)
+
+    lines = recent.splitlines()
+    assert len(lines) == 3
+    assert lines[0].endswith("[面试官] 面试官问。")
+    assert lines[1].endswith("[我] 我答。")
+    assert lines[2].endswith("[面试官] 面试官再问。")
+
+
+def test_recent_text_segment_timestamp_is_first_sentence(tmp_path: Path) -> None:
+    """段时间戳取段内第一句的时间戳，段内后续句子的时间戳不影响。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "第一句。")
+    log.append(ROLE_INTERVIEWER, "第二句。")
+    # 把段内第二句的时间戳改掉：模拟跨秒的连续发言
+    log._lines[1] = "23:59:59 [面试官] 第二句。"  # noqa: SLF001 - 构造跨秒场景
+
+    recent = log.recent_text(8000)
+
+    lines = recent.splitlines()
+    assert len(lines) == 1
+    assert not lines[0].startswith("23:59:59")
+    assert re.match(
+        r"^\d{2}:\d{2}:\d{2} \[面试官\] 第一句。第二句。$", lines[0]
+    )
+
+
+def test_interviewer_query_collects_interviewer_only(tmp_path: Path) -> None:
+    """取材只含面试官发言，我的话不进 query。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "介绍下你的项目。")
+    log.append(ROLE_SELF, "好的。")
+    log.append(ROLE_INTERVIEWER, "数据库怎么设计的？")
+
+    assert log.interviewer_query() == "介绍下你的项目。数据库怎么设计的？"
+
+
+def test_interviewer_query_resets_after_submit(tmp_path: Path) -> None:
+    """提交发出后重置起点，下一轮只取新发言。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "第一道题是什么？")
+    assert log.interviewer_query() == "第一道题是什么？"
+
+    log.reset_query_start()
+    log.append(ROLE_INTERVIEWER, "第二道题怎么答？")
+
+    assert log.interviewer_query() == "第二道题怎么答？"
+
+
+def test_interviewer_query_empty_without_interviewer_lines(tmp_path: Path) -> None:
+    """没有面试官发言或取材起点后没有新发言时是空串。"""
+    log = _make_log(tmp_path)
+    assert log.interviewer_query() == ""
+    log.start_session()
+    log.append(ROLE_SELF, "只有我说的话。")
+    assert log.interviewer_query() == ""
+
+    log.reset_query_start()
+    log.append(ROLE_SELF, "还是只有我。")
+    assert log.interviewer_query() == ""
+
+
+def test_interviewer_query_tail_keeps_sentence_boundary(tmp_path: Path) -> None:
+    """超上限时取尾部并按句子边界切，整句保留、最新内容在尾部。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "短句。" + "长" * 300 + "。")
+    log.append(ROLE_INTERVIEWER, "最新的问题是什么？")
+
+    query = log.interviewer_query(100)
+
+    assert len(query) <= 100
+    assert query == "最新的问题是什么？"
+
+
+def test_interviewer_query_start_zeros_on_new_session(tmp_path: Path) -> None:
+    """clear 封存重开后取材起点归零，新会话的发言照常取材。"""
+    log = _make_log(tmp_path)
+    log.start_session()
+    log.append(ROLE_INTERVIEWER, "旧会话的题。")
+    log.reset_query_start()
+    log.append(ROLE_INTERVIEWER, "重置后的题。")
+    assert log.interviewer_query() == "重置后的题。"
+
+    log.clear()
+    log.append(ROLE_INTERVIEWER, "新会话的题。")
+
+    assert log.interviewer_query() == "新会话的题。"
+
+
+def test_tail_by_sentences_keeps_whole_sentences() -> None:
+    """尾部截断按句子边界累计整句；单句超限时截单句的尾部。"""
+    text = "一二三四五。" * 3
+
+    assert _tail_by_sentences(text, 100) == text
+    assert _tail_by_sentences(text, 12) == "一二三四五。一二三四五。"
+    assert _tail_by_sentences(text, 5) == "二三四五。"
+    assert _tail_by_sentences("", 10) == ""
+    assert _tail_by_sentences(text, 0) == ""
 
 
 def test_latest_text_returns_last_sentence(tmp_path: Path) -> None:

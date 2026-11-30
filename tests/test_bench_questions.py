@@ -100,12 +100,6 @@ def test_project_questions_expect_retrieval() -> None:
 
 
 def test_every_question_type_is_covered() -> None:
-    """题目集覆盖了五种题型，不是只测一种。"""
+    """题目集覆盖了三种合法题型，不是只测一种。"""
     covered = {question.expected_type for question in BENCH_QUESTIONS}
-    assert covered == {
-        "unknown",
-        "debugging",
-        "system_design",
-        "coding",
-        "project",
-    }
+    assert {"conceptual", "coding", "project"} <= covered

@@ -147,15 +147,17 @@ FIRST_ITEM_METRIC: str = "first_item"
 TOTAL_LATENCY_METRIC: str = "total_latency"
 
 # 项目模式提交问题时，对话日志在 user 消息里的段落标题。
-# 日志正文（``DialogueLog.recent_text()``，含角色标注）拼在这一段下面，
-# 位置在 user 消息靠前、本轮问题之前，见《5-语音输入与流式ASR》项目模式一节
+# 日志的段落式全文（``DialogueLog.recent_text()``，按发言段合并）拼在
+# 这一段下面，位置在 user 消息靠前，见《5-语音输入与流式ASR》项目模式一节
 DIALOGUE_CONTEXT_TITLE: str = "对话上下文"
 
-# 项目模式附加给模型的两句指令：拼在检索内容之后（没检索到内容时
-# 拼在问题之后），提醒模型围绕问题回答、先理解语音转写的问题原意
+# 项目模式附加给模型的说明句：拼在段落式上下文尾部，说明最后一段发言
+# 可能是问题，模型结合上下文自行判断要回答什么——项目模式不再有单独
+# 的问题文本，也没有「问题：{question}」的硬拼装
 DIALOGUE_CONTEXT_NOTES: str = (
+    "以上是面试对话记录，最后一段发言可能是问题，"
+    "请结合上下文判断需要回答什么。"
     "检索出来的内容不一定对问题有用，请围绕问题进行回答。"
-    "面试官的问题来自语音转写，可能不精准，先理解他的意思，再以精准的表述回答。"
 )
 
 # 框架事件的事件类型：普通题与代码题共用同一个类型，
@@ -478,11 +480,16 @@ class QuestionManager:
         image_data_url: str | None = None,
         *,
         dialogue_context: str | None = None,
+        query_text: str | None = None,
     ) -> None:
         """提交一条题面，可以带一张截图。
 
         空文本且没有图直接返回，不建会话也不发请求；同一会话内规范化后重复的
         题面直接忽略，只写日志，不重复请求；其余情况新建会话并发起一次流式请求。
+
+        项目模式提交（带 ``dialogue_context``）没有单独的题面：上下文整体
+        进 user 消息，空文本不触发空拦截，也不受文本去重限制——每次 F11
+        都要能发出请求。
 
         带图提交不受文本去重限制：纯截图时题面为空，再按一次 F9 要能发新请求，
         见《4-截图输入与多模态》与语音合并一节。带图时文字取当前会话保留的
@@ -492,18 +499,23 @@ class QuestionManager:
         照样发请求，见《6-Dify检索与项目知识》故障降级一节。
 
         ``dialogue_context`` 是项目模式的对话日志上下文：
-        ``DialogueLog.recent_text()`` 的全文，含角色标注。给了它时组装
-        请求会把日志拼进 user 消息靠前位置、问题之前，并把两句项目模式
-        指令附加在检索内容之后；不给时（普通模式）行为零变化，
-        见《5-语音输入与流式ASR》项目模式一节。
+        ``DialogueLog.recent_text()`` 的段落式全文，按发言段合并。给了它时
+        组装请求把上下文与项目模式说明句放进 user 消息靠前位置；不给时
+        （普通模式）行为零变化，见《5-语音输入与流式ASR》项目模式一节。
+
+        ``query_text`` 是项目模式分类与检索共用的取材 query：
+        ``DialogueLog.interviewer_query()`` 的拼接文本。给了它时分类输入与
+        检索查询都用它，不再用空题面；不给时（普通模式）分类与检索仍用题面。
 
         :param text: 用户输入的题面。
         :param image_data_url: 截图的 data URL，没有截图时传 None。
         :param dialogue_context: 对话日志上下文，普通模式不传。
+        :param query_text: 分类与检索的取材 query，普通模式不传。
         """
         stripped = text.strip()
         has_image = bool(image_data_url)
-        if not stripped and not has_image:
+        is_project = bool((dialogue_context or "").strip())
+        if not stripped and not has_image and not is_project:
             log_event(
                 "question.submit_empty",
                 "提交内容为空，不建会话也不发请求",
@@ -517,7 +529,8 @@ class QuestionManager:
 
         normalized = normalize_text(effective_text)
         if (
-            not has_image
+            not is_project
+            and not has_image
             and self._session is not None
             and normalized in self._seen_normalized
         ):
@@ -540,15 +553,16 @@ class QuestionManager:
             image_data_url=image_data_url,
             request_id=str(uuid.uuid4()),
             dialogue_context=(dialogue_context or "").strip(),
+            query_text=(query_text or "").strip(),
         )
         self._session = session
-        if not has_image:
-            # 只有文本提交写进去重集合。集合是会话级累积键（规范化文本），
-            # 新问题（``new_question``）才清空：会话里的 A、B、A 不会把 A
-            # 提交两次，会话标识由这个集合的生命周期隐式承载，
-            # 见《8-集成与验收》问题去重一节。
-            # 带图提交既不查也不写这个集合：上面的去重豁免已经保证它能发出去，
-            # 动集合会连带放掉后面本该被拦的重复文本
+        if not is_project and not has_image:
+            # 只有普通模式的文本提交写进去重集合。集合是会话级累积键
+            # （规范化文本），新问题（``new_question``）才清空：会话里的
+            # A、B、A 不会把 A 提交两次，会话标识由这个集合的生命周期
+            # 隐式承载，见《8-集成与验收》问题去重一节。
+            # 带图提交与项目模式提交既不查也不写这个集合：带图靠上面的
+            # 去重豁免保证它能发出去，项目模式每次 F11 都要能重新发送。
             self._seen_normalized.add(normalized)
 
         if has_image or session.image_data_url:
@@ -556,7 +570,10 @@ class QuestionManager:
             # 回答模型自己判这次要不要写代码，见《4-截图输入与多模态》
             classification = _screenshot_classification()
         else:
-            classification = await self._classify(effective_text)
+            # 项目模式用取材 query 判定题型，普通模式用题面
+            classification = await self._classify(
+                session.query_text or effective_text
+            )
         self._classification = classification
         session.question_type = classification.question_type
         session.rag_required = classification.rag_required
@@ -580,7 +597,8 @@ class QuestionManager:
         self._notify_coding_mode(classification.question_type)
 
         # 策略说要检索就发起检索，把上下文拼进模型请求，
-        # 见《6-Dify检索与项目知识》检索流程一节
+        # 见《6-Dify检索与项目知识》检索流程一节。
+        # 项目模式检索查询用取材 query，普通模式用题面
         decision = self._policy.decide(classification)
         log_event(
             "question.retrieval_decided",
@@ -591,7 +609,9 @@ class QuestionManager:
         )
 
         context, _sources = await self._retrieve_context(
-            session, effective_text, decision.should_retrieve
+            session,
+            session.query_text or effective_text,
+            decision.should_retrieve,
         )
 
         # 截图提交不等整条流结束：采集与提交链路不能被生成拖住，
@@ -608,13 +628,18 @@ class QuestionManager:
         """用当前会话同一份材料重新生成一次。
 
         不受去重限制，这是用户明确要求的重新分析。
-        没有当前会话，或会话里既没有题面也没有截图时直接返回。
+        没有当前会话，或会话里既没有题面也没有截图、也没有对话上下文时
+        直接返回——项目模式的会话没有单独题面，靠对话上下文重新分析。
         带截图的会话重新分析时复用同一张图，
         见《8-集成与验收》重新分析时用同一份材料一节。
-        策略说要检索时按同一份题面重新检索一次。
+        策略说要检索时按同一份材料重新检索一次。
         """
         session = self._session
-        if session is None or (not session.text and not session.image_data_url):
+        if session is None or (
+            not session.text
+            and not session.image_data_url
+            and not (session.dialogue_context or "").strip()
+        ):
             log_event(
                 "question.reanalyze_skipped",
                 "当前没有可重新分析的问题",
@@ -628,7 +653,10 @@ class QuestionManager:
             # 带图会话重新分析同样按截图题处理，不出分类模型
             classification = _screenshot_classification()
         else:
-            classification = await self._classify(session.text or "")
+            # 项目模式重新分析同样用取材 query 判定题型与检索
+            classification = await self._classify(
+                session.text or session.query_text or ""
+            )
         self._classification = classification
         session.question_type = classification.question_type
         session.rag_required = classification.rag_required
@@ -648,7 +676,9 @@ class QuestionManager:
         self._notify_coding_mode(classification.question_type)
         # 重新分析同样按策略重新检索，检索期间新问题到达时这次检索会被取消
         context, _sources = await self._retrieve_context(
-            session, session.text or "", decision.should_retrieve
+            session,
+            session.text or session.query_text or "",
+            decision.should_retrieve,
         )
         await self._start_request(session, classification.question_type, context)
 
@@ -835,25 +865,19 @@ class QuestionManager:
         检索上下文是回调的末位参数，没有上下文时按老签名调用，
         兼容不带 context 参数的回调。
 
-        项目模式（会话带对话日志上下文）时在组装前先拼：
-        日志进 user 消息靠前位置、问题之前，两句指令拼在检索内容之后
-        （没检索到内容时拼在问题之后单独成段，检索上下文传 None）。
-        普通模式两步都原样返回，见《5-语音输入与流式ASR》项目模式一节。
+        项目模式（会话带对话日志上下文）时没有单独的问题文本：题面位置
+        放渲染后的段落式上下文，尾部附说明句，模型结合上下文自行判断
+        要回答什么；检索内容仍由 build 回调追加在后面。
+        普通模式原样返回，见《5-语音输入与流式ASR》项目模式一节。
         """
         if not self._dialogue_context():
             # 普通模式：行为零变化
             if context is None:
                 return self._build_messages(question, question_type)
             return self._build_messages(question, question_type, context)
+        question = self._context_with_notes()
         if context and context.strip():
-            # 检索到内容：日志进问题之前，指令跟在检索内容后面
-            question = self._question_with_dialogue_context(question)
-            context = f"{context.strip()}\n\n{DIALOGUE_CONTEXT_NOTES}"
             return self._build_messages(question, question_type, context)
-        # 没检索到内容（含降级）：指令单独成段跟在问题后面，不带检索段
-        question = self._question_with_dialogue_context(
-            question, notes=DIALOGUE_CONTEXT_NOTES
-        )
         return self._build_messages(question, question_type)
 
     def _multimodal_messages(
@@ -870,8 +894,8 @@ class QuestionManager:
         检索上下文是回调的末位参数，没有上下文时按老签名调用，
         兼容不带 context 参数的回调。
 
-        项目模式的对话日志拼装与文本请求同一条路：日志进 user 靠前
-        位置、指令拼在检索内容之后（没检索到内容时拼在问题后面），
+        项目模式的对话日志拼装与文本请求同一条路：题面位置放段落式
+        上下文与说明句，检索内容追加在后面，
         见《5-语音输入与流式ASR》项目模式一节。
         """
         if not self._dialogue_context():
@@ -883,15 +907,11 @@ class QuestionManager:
             return self._build_multimodal_messages(
                 question, image_data_url, question_type, context
             )
+        question = self._context_with_notes()
         if context and context.strip():
-            question = self._question_with_dialogue_context(question)
-            context = f"{context.strip()}\n\n{DIALOGUE_CONTEXT_NOTES}"
             return self._build_multimodal_messages(
                 question, image_data_url, question_type, context
             )
-        question = self._question_with_dialogue_context(
-            question, notes=DIALOGUE_CONTEXT_NOTES
-        )
         return self._build_multimodal_messages(
             question, image_data_url, question_type
         )
@@ -903,24 +923,18 @@ class QuestionManager:
             return ""
         return (session.dialogue_context or "").strip()
 
-    def _question_with_dialogue_context(self, question: str, notes: str = "") -> str:
-        """把对话日志拼进问题文本的靠前位置。
+    def _context_with_notes(self) -> str:
+        """把对话日志上下文与项目模式说明句拼成题面位置的文本。
 
-        user 消息的最终顺序是：对话日志 → 本轮问题 → 检索内容（由
-        build 回调把 context 追加在问题之后）。检索没取到内容时
-        ``notes`` 给出项目模式的附加指令，跟在问题后面单独成段。
-        没有注入日志、题面为空时原样返回，普通模式行为零变化。
-
-        :param question: 本轮问题文本。
-        :param notes: 可选的附加指令，拼在问题之后单独成段。
+        user 消息的最终顺序是：段落式上下文 → 说明句 → 检索内容（由
+        build 回调把 context 追加在后面）。项目模式没有单独的问题文本，
+        说明句让模型结合上下文自行判断最后一段是不是问题、要回答什么。
+        没有注入日志时返回空串，普通模式行为零变化。
         """
         log_text = self._dialogue_context()
-        if not log_text or not question.strip():
-            return question
-        text = f"{DIALOGUE_CONTEXT_TITLE}：\n{log_text}\n\n问题：{question.strip()}"
-        if notes:
-            text = f"{text}\n\n{notes}"
-        return text
+        if not log_text:
+            return ""
+        return f"{DIALOGUE_CONTEXT_TITLE}：\n{log_text}\n\n{DIALOGUE_CONTEXT_NOTES}"
 
     async def _run_stream(
         self,

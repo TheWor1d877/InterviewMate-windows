@@ -16,13 +16,11 @@
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from rich.console import Group, RenderableType
 from rich.syntax import Syntax
 from rich.text import Text
-from textual.timer import Timer
 from textual.widgets import Static
 
 from app.utils.logger import log_event
@@ -67,9 +65,6 @@ COMPLETE_MARK = "✓"
 
 # 代码题思路块的小标题
 APPROACH_TITLE = "思路"
-
-# 流式追加时合并 layout 刷新的时间窗口（秒），落在 50~100ms 区间内
-REFRESH_THROTTLE_INTERVAL = 0.075
 
 
 def _step_field(step: Any, name: str) -> str:
@@ -123,18 +118,24 @@ class AnswerPanel(Static):
         self._code_language: str = CODE_LEXER
         # 代码形态下的一行提示，比如代码题没返回代码时的重试提示
         self._notice: str = ""
+        # 普通题的小节标题，按首次出现的 section_id 插入正文
+        self._sections: list[tuple[str, str]] = []
+        self._rendered_section_ids: set[str] = set()
         # 代码题的解题步骤，渲染成代码上方的思路块
         self._code_steps: list[Any] = []
-        # 流式追加的刷新节流：窗口内挂起的刷新与到期补刷的定时器
-        self._refresh_timer: Timer | None = None
-        self._refresh_pending: bool = False
-        # 上一次真正发出 layout 刷新的时刻，用来划分合并窗口
-        self._last_refresh_at: float = 0.0
         super().__init__("", markup=False, **kwargs)
 
     # ------------------------------------------------------------------
     # 对外接口
     # ------------------------------------------------------------------
+    def show_sections(self, sections: list[Any]) -> None:
+        """记录普通题小节标题；正文在收到该小节首项时显示标题。"""
+        self._sections = [
+            (str(section.id), str(section.title)) for section in sections
+        ]
+        self._rendered_section_ids.clear()
+        self.refresh(layout=True)
+
     def append_item(self, section_id: str, keyword: str, sentence: str) -> None:
         """追加一个表达单元：关键词一行，句子一行。
 
@@ -152,8 +153,15 @@ class AnswerPanel(Static):
                 section_id=section_id,
             )
             return
+        if section_id not in self._rendered_section_ids:
+            title = next(
+                (title for sid, title in self._sections if sid == section_id), ""
+            )
+            if title:
+                self._entries.append(("section", section_id, "", title))
+            self._rendered_section_ids.add(section_id)
         self._entries.append((KIND_ITEM, section_id, keyword, sentence))
-        self._request_refresh()
+        self.refresh(layout=True)
 
     def append_fallback(self, text: str) -> None:
         """追加兜底文本。
@@ -170,7 +178,7 @@ class AnswerPanel(Static):
             )
             return
         self._entries.append((KIND_FALLBACK, "", "", text))
-        self._request_refresh()
+        self.refresh(layout=True)
 
     def append_code(self, text: str) -> None:
         """追加一段代码。
@@ -184,7 +192,7 @@ class AnswerPanel(Static):
             return
         self._code_buffer.append(text)
         self._mode = MODE_CODE
-        self._request_refresh()
+        self.refresh(layout=True)
 
     def enter_code_mode(self) -> None:
         """切到代码形态，但不渲染任何内容。
@@ -258,64 +266,11 @@ class AnswerPanel(Static):
         self._code_meta = ("cpp", "cpp17", "auto")
         self._code_language = CODE_LEXER
         self._notice = ""
+        self._sections = []
+        self._rendered_section_ids.clear()
         self._code_steps = []
         self._mode = MODE_NORMAL
         self.refresh(layout=True)
-
-    # ------------------------------------------------------------------
-    # 刷新节流
-    # ------------------------------------------------------------------
-    def _request_refresh(self) -> None:
-        """请求一次 layout 刷新，把 50~100ms 内的多次追加合并成少量刷新。
-
-        流式追加是高频路径，逐条 ``refresh(layout=True)`` 会让每个事件都触发
-        全屏 reflow。这里用时间窗口合并：窗口首次追加立即刷新，窗口内其余追加
-        挂起，窗口到期统一补刷一次，保证最后一次追加一定会被刷新。
-        """
-        self._refresh_pending = True
-        if not self.is_mounted:
-            # 还没挂到界面上时没有消息循环，直接刷新即可
-            self._refresh_pending = False
-            self.refresh(layout=True)
-            return
-        now = time.monotonic()
-        if now - self._last_refresh_at < REFRESH_THROTTLE_INTERVAL:
-            # 窗口内：等定时器到期补刷
-            self._ensure_refresh_timer()
-            return
-        # 窗口外：立即刷新一次，后续请求在窗口内合并
-        self._last_refresh_at = now
-        self._refresh_pending = False
-        self.refresh(layout=True)
-        self._ensure_refresh_timer()
-
-    def _ensure_refresh_timer(self) -> None:
-        """确保窗口到期时有一次补刷，未挂载时不创建定时器。"""
-        if self._refresh_timer is None and self.is_mounted:
-            self._refresh_timer = self.set_timer(
-                REFRESH_THROTTLE_INTERVAL, self._on_refresh_timer
-            )
-
-    def _on_refresh_timer(self) -> None:
-        """节流窗口到期：把窗口内挂起的刷新补上。"""
-        self._refresh_timer = None
-        self._flush_refresh()
-        self._last_refresh_at = time.monotonic()
-
-    def _flush_refresh(self) -> None:
-        """执行挂起的 layout 刷新，没有挂起时什么也不做。"""
-        if not self._refresh_pending:
-            return
-        self._refresh_pending = False
-        self.refresh(layout=True)
-
-    def flush_pending(self) -> None:
-        """立即执行挂起的刷新，流结束时保证结束态布局完整。"""
-        if self._refresh_timer is not None:
-            self._refresh_timer.stop()
-            self._refresh_timer = None
-        self._flush_refresh()
-        self._last_refresh_at = time.monotonic()
 
     # ------------------------------------------------------------------
     # 状态
@@ -390,8 +345,6 @@ class AnswerPanel(Static):
         """把解题步骤拼成代码上方的思路块。
 
         每步一行「序号. 标题：一句话思路」，与左侧阶梯一致。
-        步骤行是正文内容，超宽时交给渲染层按面板宽度软换行，不截断；
-        只有「思路」小标题按单行截断。
         """
         block = Text()
         header = Text(APPROACH_TITLE, style="bold")
@@ -400,11 +353,20 @@ class AnswerPanel(Static):
         for index, step in enumerate(self._code_steps, start=1):
             line = Text()
             line.append(f"{index}. {_step_field(step, 'title')}", style="bold")
+            self._fit(line)
             hint = _step_field(step, "hint")
-            if hint:
-                line.append(f"：{hint}", style="dim")
-            block.append("\n")
             block.append_text(line)
+            if hint:
+                # 提示独占一行，保留换行，避免与标题连排后被截断
+                block.append("\n")
+                for hint_index, hint_part in enumerate(hint.splitlines() or [""]):
+                    if hint_index:
+                        block.append("\n")
+                    hint_line = Text(hint_part, style="dim")
+                    self._fit(hint_line)
+                    block.append_text(hint_line)
+                continue
+            block.append("\n")
         return block
 
     def _notice_line(self) -> Text:
@@ -414,15 +376,12 @@ class AnswerPanel(Static):
         return line
 
     def _build_syntax(self) -> Syntax:
-        """按当前高亮语言渲染代码，认不出的语言按 C++ 处理。
-
-        代码行按面板宽度软换行，超长行不截断、不丢失内容。
-        """
+        """按当前高亮语言渲染代码，认不出的语言按 C++ 处理。"""
         return Syntax(
             self.code_text,
             self._code_language,
             background_color="default",
-            word_wrap=True,
+            word_wrap=False,
         )
 
     def _complete_line(self) -> Text:
@@ -454,18 +413,23 @@ class AnswerPanel(Static):
     def _build_text(self) -> Text:
         """按追加顺序拼出面板内容。"""
         text = Text()
+        previous_kind = ""
         for index, (kind, _section_id, keyword, content) in enumerate(self._entries):
             if index:
-                # 两条内容之间空一行，读起来清楚些
-                text.append("\n")
-            if kind == KIND_ITEM:
-                # 小标题独占一行，正文另起一行，读起来是分点而不是一坨段落
+                # 小节标题与前后正文各空一行；普通内容保持原间隔
+                gap = "\n\n" if kind == "section" or previous_kind == "section" else "\n"
+                text.append(gap)
+            if kind == "section":
+                text.append(content, style="bold")
+            elif kind == KIND_ITEM:
+                # 关键点与正文同一行，读起来是段落而不是一串小标题
                 if keyword:
                     text.append(keyword, style="bold")
-                    text.append("\n")
+                    text.append("：")
                 text.append(content)
             else:
                 text.append(content)
+            previous_kind = kind
         return text
 
     def _fit(self, line: Text) -> None:
